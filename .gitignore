@@ -1,0 +1,28 @@
+# Flutter / Dart build artifacts
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/app/build/
+**/build/
+*.iml
+*.ipr
+*.iws
+
+# Rust FFI bridge build artifacts
+/rust/target/
+**/*.rs.bk
+*.pdb
+
+# Packaging outputs
+/dist/
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

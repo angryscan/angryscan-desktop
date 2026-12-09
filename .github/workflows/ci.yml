@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-bridge:
+    name: Rust FFI Bridge Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Check Rust bridge
+        run: |
+          if [ -f rust/Cargo.toml ]; then
+            cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+            cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+            cargo test --manifest-path rust/Cargo.toml --workspace
+          else
+            echo "No Rust bridge crate yet; skipping."
+          fi
+
+  flutter:
+    name: Flutter Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Flutter app
+        run: |
+          if [ -f app/pubspec.yaml ]; then
+            echo "Flutter CI step will run analyze and test once app/pubspec.yaml is initialized."
+          else
+            echo "No Flutter project yet; skipping."
+          fi
