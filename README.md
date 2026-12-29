@@ -1,16 +1,23 @@
 # Angry Data Scanner Desktop
 
-Cross-platform Desktop application for Angry Data Scanner (ADS) powered by **Tauri v2** + a lightweight Web UI (SPA) over the pure-Rust `angryscan` (`ads-app`) host.
+Cross-platform Desktop application for Angry Data Scanner (ADS) built on a pure-Rust domain host (`ads-desktop-host` over `ads-app`), a thin **Tauri v2** native shell (`ads-desktop-tauri`), and a **React 19 + TypeScript + Tailwind CSS v4** SPA (`app/`).
 
-## Architecture & Layout
+## Architecture
 
-- **Dual-transport `ApiClient` (single SPA frontend, zero direct FS access):**
-  - **Desktop mode (primary):** native Tauri v2 window (`invoke` / `Channel`; sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` on Linux for VDI compatibility; never bundles LGPL `WebKitGTK`).
-  - **Universal `--app` / `--web` fallback:** serves the embedded SPA from the Rust host on `127.0.0.1:0` (one-time CSPRNG token, strict `Host`/`Origin` validation, `Cache-Control: no-store`) and opens the system browser in `--app` mode for corporate Linux/VDI without `libwebkit2gtk-4.1` or Windows without `WebView2`. Forward-compatible with future remote/server management.
-- **Rust-hosted system tray & OS notifications:** work in both Tauri and `--app` fallback modes even when the window is closed (pure-Rust `ksni`/`zbus` on Linux without GTK/`libappindicator`/`libdbus-sys`; privacy-safe aggregated status only — never raw PII or sensitive paths).
-- `app/` — Web UI SPA (live byte-weighted & per-object progress, non-jumping virtualized findings table, `RoaringBitmap` faceted filters, Stage A built-in charts, dynamic JSON Schema plugin forms, `On-Demand Reveal` & `Transactional Masker` UI).
-- `rust/` — Thin Rust host (`Tauri v2` commands/channels, localhost `--app` HTTP/SSE fallback, tray & OS notifications) delegating to `ads-app`.
-- `packaging/` — Self-contained distribution builds across two orthogonal axes: `(Slim | Full Offline Bundle) × (Installer | Portable)`.
+- **Unified Localhost HTTP/SSE Transport (`127.0.0.1:0`, Axum 0.8):**
+  A single typed `ApiClient` and shared REST/SSE API serves both desktop and headless browser modes with zero direct filesystem access from the SPA, remaining forward-compatible with a future remote server mode:
+  - **Tauri v2 (`angryscan-desktop`):** native WebView window authenticating via `Authorization: Bearer <token>` (256-bit CSPRNG token retrieved from `get_bootstrap()` and kept strictly in JS memory), plus 5 thin native commands (`get_bootstrap`, `pick_directories`, `pick_files`, `save_file`, `reveal_in_folder`) and native path drag-and-drop. On Linux, sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` before spawning threads and never bundles LGPL `WebKitGTK`. Supports `--app [--no-open]` early dispatch before `tauri::Builder`.
+  - **Headless `--app` (`angryscan-web`):** standalone pure-Rust binary (`#![forbid(unsafe_code)]`, 0 GTK / 0 WebKitGTK / 0 `libappindicator` / 0 `libdbus` for corporate Linux/VDI environments). Opens the system browser at `http://127.0.0.1:<port>/#bootstrap=<single_use_token>`, clears the URL fragment via `history.replaceState`, and exchanges it for an `HttpOnly; SameSite=Strict; Path=/` cookie (`ads_session_<port>`). Enforces strict `Host` and `Origin` checks, `CorsLayer` outside auth, and `Cache-Control: no-store`.
+- **System Tray & OS Notifications:**
+  Pure-Rust `ksni`/`zbus` on Linux (with `StatusNotifierWatcher` detection and conditional `close_to_tray`), `tray-icon` on Windows/macOS, and privacy-safe OS notifications (`notify-rust`, strictly `ScanTraySummary` — never raw PII or sensitive paths).
+
+## Repository Layout
+
+- `rust/ads-desktop-host` — Domain host (`#![forbid(unsafe_code)]`, `ads-app`, Wire DTOs via `ts-rs`, Axum HTTP/SSE server, `angryscan-web` binary).
+- `rust/ads-desktop-tauri` — Thin Tauri v2 desktop shell (`angryscan-desktop` binary).
+- `app/` — React 19 + TypeScript + Tailwind CSS v4 + Vite SPA (`npm ci`, generated types in `app/src/api/generated.ts`).
+- `packaging/` — Orthogonal distribution builds: `(Slim | Full Offline Bundle) × (Installer | Portable)`.
+- `deny.toml` — Root `cargo-deny` license, advisory, and dependency ban policy.
 
 ## License
 
