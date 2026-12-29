@@ -1,0 +1,89 @@
+[workspace]
+resolver = "3"
+members = [
+    "ads-desktop-host",
+    "ads-desktop-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/angryscan/angryscan-desktop"
+homepage = "https://angryscan.org"
+authors = ["Angry Data Scanner Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[workspace.dependencies]
+ads-app = { version = "0.1.0", path = "../../angryscan/crates/ads-app", default-features = false }
+ads-config = { version = "0.1.0", path = "../../angryscan/crates/ads-config" }
+ads-flow = { version = "0.1.0", path = "../../angryscan/crates/ads-flow" }
+ads-pack = { version = "0.1.0", path = "../../angryscan/crates/ads-pack", default-features = false }
+ads-reveal = { version = "0.1.0", path = "../../angryscan/crates/ads-reveal" }
+ads-sink = { version = "0.1.0", path = "../../angryscan/crates/ads-sink" }
+ads-store = { version = "0.1.0", path = "../../angryscan/crates/ads-store" }
+ads-types = { version = "0.1.0", path = "../../angryscan/crates/ads-types" }
+
+axum = "0.8"
+clap = { version = "4.6", features = ["derive"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+fs4 = "0.13"
+futures-core = "0.3"
+getrandom = "0.4"
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+ksni = "0.3"
+notify-rust = { version = "4", default-features = false, features = ["z-with-tokio"] }
+open = "5"
+rust-embed = "8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+subtle = "2.6"
+tauri = { version = "2", default-features = false, features = ["wry", "webview-data-url"] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal", "fs", "io-util"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1.1"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "set-header"] }
+tray-icon = { version = "0.24", default-features = false }
+ts-rs = { version = "11", features = ["serde-compat"] }
+zeroize = { version = "1.9", features = ["derive"] }
+
+[profile.dev]
+panic = "unwind"
+
+[profile.dev.package.argon2]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.zstd]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

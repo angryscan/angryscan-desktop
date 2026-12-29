@@ -1,0 +1,65 @@
+[package]
+name = "ads-desktop-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Pure-Rust domain host and localhost HTTP/SSE transport for Angry Data Scanner Desktop"
+
+[lints]
+workspace = true
+
+[features]
+default = ["embed-spa"]
+embed-spa = ["dep:rust-embed"]
+
+[[bin]]
+name = "angryscan-web"
+path = "src/bin/angryscan_web.rs"
+
+[dependencies]
+ads-app = { workspace = true }
+ads-config = { workspace = true }
+ads-flow = { workspace = true }
+ads-pack = { workspace = true }
+ads-reveal = { workspace = true }
+ads-sink = { workspace = true }
+ads-store = { workspace = true }
+ads-types = { workspace = true }
+
+axum = { workspace = true }
+clap = { workspace = true }
+fs4 = { workspace = true }
+futures-core = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+notify-rust = { workspace = true }
+open = { workspace = true }
+rust-embed = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+toml = { workspace = true }
+tower-http = { workspace = true }
+ts-rs = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { workspace = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+http-body-util = { workspace = true }
+tower = { workspace = true }
