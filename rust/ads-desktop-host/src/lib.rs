@@ -6,10 +6,17 @@
 //! assets from `../../app/dist` (wired in task 3.4).
 
 pub mod dto;
+pub mod fs_browser;
 pub mod instance;
+pub mod packs;
+pub mod prefs;
+pub mod state;
 pub mod workspace_resolve;
 
+use http::StatusCode;
 use thiserror::Error;
+
+use crate::dto::ApiErrorDto;
 
 /// Configuration for running the headless localhost web host (`--app` / `angryscan-web`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +37,59 @@ pub enum HostError {
     /// Placeholder error variant for unimplemented host operations.
     #[error("host operation is not yet implemented")]
     NotImplemented,
+
+    /// Client supplied invalid input or failed validation (`422`).
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
+    /// Requested resource was not found (`404`).
+    #[error("not found: {0}")]
+    NotFound(String),
+
+    /// Caller lacks permission to access the requested resource (`403`).
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// Operation conflicts with current host or workspace state (`409`).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    /// Transient conflict that the client may retry (`409`, `retryable = true`).
+    #[error("retryable conflict: {0}")]
+    RetryableConflict(String),
+
+    /// Request payload exceeded the configured byte limit (`413`).
+    #[error("payload exceeds maximum allowed size of {limit} bytes")]
+    PayloadTooLarge {
+        /// Maximum permitted payload size in bytes.
+        limit: usize,
+    },
+
+    /// Imported `.adspack` was signed by an untrusted Ed25519 key (`422`).
+    #[error("pack signing key is not trusted")]
+    PackUntrustedKey {
+        /// Hex-encoded Ed25519 key identifier (`key_id_hex`).
+        key_id_hex: String,
+    },
+
+    /// Operation was throttled by rate limiting (`429`).
+    #[error("rate limited; retry after {retry_after_secs}s")]
+    RateLimited {
+        /// Suggested retry delay in seconds (`>= 1`).
+        retry_after_secs: u64,
+    },
+
+    /// Requested scan is currently active and cannot be modified or deleted (`409`).
+    #[error("scan is currently active")]
+    ScanAlreadyActive,
+
+    /// Workspace reveal key is currently locked (`423`).
+    #[error("workspace key is locked: {0}")]
+    Locked(String),
+
+    /// Operation exceeded its wall-clock deadline (`504`).
+    #[error("operation timed out: {0}")]
+    Timeout(String),
 
     /// Workspace or configuration resolution failed.
     #[error("configuration error: {0}")]
@@ -84,6 +144,232 @@ pub enum HostError {
     SecurityDescriptor(String),
 }
 
+impl HostError {
+    /// Returns the `Retry-After` header value in seconds, if applicable.
+    #[must_use]
+    pub const fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_after_secs } => Some(*retry_after_secs),
+            _ => None,
+        }
+    }
+
+    /// Maps this error to its HTTP status code and wire-safe [`ApiErrorDto`].
+    #[must_use]
+    pub fn to_http_response_parts(&self) -> (StatusCode, ApiErrorDto) {
+        match self {
+            Self::InvalidInput(msg) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ApiErrorDto::validation(ads_app::sanitize_error_or_detail_text(msg)),
+            ),
+            Self::NotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                ApiErrorDto::not_found(ads_app::sanitize_error_or_detail_text(msg)),
+            ),
+            Self::PermissionDenied(msg) => (
+                StatusCode::FORBIDDEN,
+                ApiErrorDto::forbidden(ads_app::sanitize_error_or_detail_text(msg)),
+            ),
+            Self::Conflict(msg) => (
+                StatusCode::CONFLICT,
+                ApiErrorDto::conflict(ads_app::sanitize_error_or_detail_text(msg)),
+            ),
+            Self::RetryableConflict(msg) => custom_error(
+                StatusCode::CONFLICT,
+                "conflict",
+                ads_app::sanitize_error_or_detail_text(msg),
+                true,
+            ),
+            Self::PayloadTooLarge { limit } => custom_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("Payload exceeds maximum allowed size of {limit} bytes"),
+                false,
+            ),
+            Self::PackUntrustedKey { key_id_hex } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ApiErrorDto::pack_untrusted_key(
+                    key_id_hex.clone(),
+                    "Pack signing key is not trusted",
+                ),
+            ),
+            Self::RateLimited { retry_after_secs } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                ApiErrorDto::rate_limited(format!(
+                    "Too many requests; retry after {retry_after_secs}s"
+                )),
+            ),
+            Self::ScanAlreadyActive => custom_error(
+                StatusCode::CONFLICT,
+                "scan_already_active",
+                "Scan is currently active",
+                false,
+            ),
+            Self::Locked(msg) => (
+                StatusCode::LOCKED,
+                ApiErrorDto::locked(ads_app::sanitize_error_or_detail_text(msg)),
+            ),
+            Self::Timeout(msg) => custom_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "timeout",
+                ads_app::sanitize_error_or_detail_text(msg),
+                true,
+            ),
+            Self::App(app_err) => app_error_to_http_parts(app_err),
+            Self::Config(cfg_err) => config_error_to_http_parts(cfg_err),
+            Self::Io(io_err) => io_error_to_http_parts(io_err),
+            Self::NotImplemented => (
+                StatusCode::NOT_IMPLEMENTED,
+                ApiErrorDto::internal("Operation is not implemented"),
+            ),
+            Self::Serialization(_)
+            | Self::PortableExeDirUnavailable
+            | Self::FocusFileSymlink
+            | Self::FocusFileTooLarge { .. }
+            | Self::InvalidFocusRecord(_)
+            | Self::FocusFileUnreadable
+            | Self::FocusRequestFailed(_)
+            | Self::TokenGeneration(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ApiErrorDto::internal(ads_app::sanitize_error_or_detail_text(&self.to_string())),
+            ),
+            #[cfg(windows)]
+            Self::SecurityDescriptor(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ApiErrorDto::internal("Failed to apply restricted file permissions"),
+            ),
+        }
+    }
+
+    /// Converts this error into a wire-safe [`ApiErrorDto`].
+    #[must_use]
+    pub fn to_api_error(&self) -> ApiErrorDto {
+        self.to_http_response_parts().1
+    }
+
+    /// Returns the HTTP status code associated with this error.
+    #[must_use]
+    pub fn status_code(&self) -> StatusCode {
+        self.to_http_response_parts().0
+    }
+}
+
+fn custom_error(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+    retryable: bool,
+) -> (StatusCode, ApiErrorDto) {
+    (
+        status,
+        ApiErrorDto {
+            code: code.to_owned(),
+            message: message.into(),
+            retryable,
+            details: std::collections::BTreeMap::new(),
+        },
+    )
+}
+
+fn app_error_to_http_parts(app_err: &ads_app::AppError) -> (StatusCode, ApiErrorDto) {
+    let safe = app_err.to_safe_error();
+    let status = match safe.code {
+        ads_app::AppErrorCode::PassphraseRequired => StatusCode::LOCKED,
+        ads_app::AppErrorCode::WrongPassphrase => StatusCode::UNAUTHORIZED,
+        ads_app::AppErrorCode::ScanAlreadyActive | ads_app::AppErrorCode::MaskOutputCollision => {
+            StatusCode::CONFLICT
+        }
+        ads_app::AppErrorCode::ScanNotFound
+        | ads_app::AppErrorCode::ObjectNotFound
+        | ads_app::AppErrorCode::ConnectionNotFound
+        | ads_app::AppErrorCode::PluginNotFound
+        | ads_app::AppErrorCode::SecretNotFound => StatusCode::NOT_FOUND,
+        ads_app::AppErrorCode::InvalidInput
+        | ads_app::AppErrorCode::InvalidFileUri
+        | ads_app::AppErrorCode::PlaintextSecretRejected
+        | ads_app::AppErrorCode::MaskPathTraversal => StatusCode::UNPROCESSABLE_ENTITY,
+        ads_app::AppErrorCode::Io => match app_err {
+            ads_app::AppError::Io(io_err) => io_error_status(io_err),
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        },
+        ads_app::AppErrorCode::Config => match app_err {
+            ads_app::AppError::Config(cfg_err) => config_error_status(cfg_err),
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
+        },
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, ApiErrorDto::from_safe_error(safe))
+}
+
+fn config_error_status(cfg_err: &ads_config::ConfigError) -> StatusCode {
+    match cfg_err {
+        ads_config::ConfigError::Io { source, .. } => io_error_status(source),
+        ads_config::ConfigError::MissingPassphrase => StatusCode::LOCKED,
+        ads_config::ConfigError::RuleGroupInUse { .. } => StatusCode::CONFLICT,
+        ads_config::ConfigError::TomlSerialize { .. }
+        | ads_config::ConfigError::JsonSerialize { .. }
+        | ads_config::ConfigError::MissingHomeDir { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        ads_config::ConfigError::TomlParse { .. }
+        | ads_config::ConfigError::JsonParse { .. }
+        | ads_config::ConfigError::UnsupportedSchemaVersion { .. }
+        | ads_config::ConfigError::InvalidId { .. }
+        | ads_config::ConfigError::InvalidConfig { .. }
+        | ads_config::ConfigError::PlaintextSecretRejected { .. }
+        | ads_config::ConfigError::InvalidSecretRef { .. }
+        | ads_config::ConfigError::Pack { .. }
+        | ads_config::ConfigError::InvalidPattern { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+    }
+}
+
+fn config_error_to_http_parts(cfg_err: &ads_config::ConfigError) -> (StatusCode, ApiErrorDto) {
+    match cfg_err {
+        ads_config::ConfigError::Io { source, .. } => io_error_to_http_parts(source),
+        ads_config::ConfigError::MissingPassphrase => (
+            StatusCode::LOCKED,
+            ApiErrorDto::locked("Workspace passphrase is required"),
+        ),
+        ads_config::ConfigError::RuleGroupInUse { .. } => (
+            StatusCode::CONFLICT,
+            ApiErrorDto::conflict(ads_app::sanitize_error_or_detail_text(&cfg_err.to_string())),
+        ),
+        ads_config::ConfigError::TomlSerialize { .. }
+        | ads_config::ConfigError::JsonSerialize { .. }
+        | ads_config::ConfigError::MissingHomeDir { .. } => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorDto::internal(ads_app::sanitize_error_or_detail_text(&cfg_err.to_string())),
+        ),
+        _ => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiErrorDto::validation(ads_app::sanitize_error_or_detail_text(&cfg_err.to_string())),
+        ),
+    }
+}
+
+fn io_error_status(io_err: &std::io::Error) -> StatusCode {
+    match io_err.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn io_error_to_http_parts(io_err: &std::io::Error) -> (StatusCode, ApiErrorDto) {
+    match io_err.kind() {
+        std::io::ErrorKind::NotFound => (
+            StatusCode::NOT_FOUND,
+            ApiErrorDto::not_found("Requested resource was not found"),
+        ),
+        std::io::ErrorKind::PermissionDenied => (
+            StatusCode::FORBIDDEN,
+            ApiErrorDto::forbidden("Permission denied"),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiErrorDto::internal("Filesystem or I/O operation failed"),
+        ),
+    }
+}
+
 /// Entrypoint for headless browser mode (`angryscan-web` / `angryscan-desktop --app`).
 ///
 /// Full HTTP/SSE server implementation is delivered in Group 3.
@@ -93,7 +379,9 @@ pub fn run_web_mode(_config: HostConfig) -> Result<(), HostError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostConfig, run_web_mode};
+    use http::StatusCode;
+
+    use super::{HostConfig, HostError, run_web_mode};
 
     #[test]
     fn default_host_config_opens_browser() {
@@ -107,5 +395,58 @@ mod tests {
             open_browser: false,
         });
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn host_error_maps_status_codes_and_retryable_flags() {
+        let (status, dto) = HostError::ScanAlreadyActive.to_http_response_parts();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(dto.code, "scan_already_active");
+        assert!(!dto.retryable);
+
+        let (status, dto) =
+            HostError::RetryableConflict("busy".to_owned()).to_http_response_parts();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(dto.retryable);
+
+        let (status, dto) = HostError::PackUntrustedKey {
+            key_id_hex: "abcd".to_owned(),
+        }
+        .to_http_response_parts();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(dto.code, "pack_untrusted_key");
+        assert_eq!(
+            dto.details.get("key_id_hex").map(String::as_str),
+            Some("abcd")
+        );
+
+        let err = HostError::RateLimited {
+            retry_after_secs: 4,
+        };
+        assert_eq!(err.retry_after_secs(), Some(4));
+        let (status, dto) = err.to_http_response_parts();
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(dto.retryable);
+
+        let io_perm = HostError::Config(ads_config::ConfigError::Io {
+            path: None,
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        });
+        assert_eq!(io_perm.status_code(), StatusCode::FORBIDDEN);
+
+        let io_other = HostError::Config(ads_config::ConfigError::Io {
+            path: None,
+            source: std::io::Error::other("disk error"),
+        });
+        assert_eq!(io_other.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let invalid_id = HostError::Config(ads_config::ConfigError::InvalidId {
+            id: "../bad".to_owned(),
+            reason: "traversal".to_owned(),
+        });
+        assert_eq!(invalid_id.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let locked_cfg = HostError::Config(ads_config::ConfigError::MissingPassphrase);
+        assert_eq!(locked_cfg.status_code(), StatusCode::LOCKED);
     }
 }
