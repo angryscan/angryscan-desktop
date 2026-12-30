@@ -88,7 +88,7 @@ fn configure_linux_webkit_env() {
 #[derive(Clone)]
 struct ShutdownContext {
     host_state: Arc<HostState>,
-    tray: Arc<OnceLock<Arc<TrayController>>>,
+    tray: Arc<Mutex<Option<Arc<TrayController>>>>,
     instance_guard: Arc<Mutex<Option<PrimaryInstanceGuard>>>,
     server_shutdown_tx: Arc<Mutex<Option<tauri::async_runtime::Sender<()>>>>,
     server_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
@@ -138,7 +138,14 @@ fn initiate_graceful_shutdown(app: tauri::AppHandle, ctx: ShutdownContext) {
             let _ = task.await;
         }
 
-        if let Some(tray) = ctx.tray.get() {
+        ctx.host_state.scans().clear_terminal_summary_hook();
+
+        let tray = ctx
+            .tray
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tray) = tray {
             tray.shutdown_async().await;
         }
 
@@ -321,7 +328,7 @@ fn setup_tray_and_notifications(handle: &tauri::AppHandle, shutdown: &ShutdownCo
     shutdown
         .host_state
         .set_tray_available(tray.tray_available());
-    let _ = shutdown.tray.set(Arc::clone(&tray));
+    *shutdown.tray.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&tray));
     wire_terminal_summary_notifications(&shutdown.host_state, &tray);
 }
 
@@ -427,7 +434,7 @@ fn run_gui_mode(cli: CliArgs) -> Result<(), String> {
 
     let shutdown = ShutdownContext {
         host_state,
-        tray: Arc::new(OnceLock::new()),
+        tray: Arc::new(Mutex::new(None)),
         instance_guard: Arc::new(Mutex::new(Some(guard))),
         server_shutdown_tx: Arc::new(Mutex::new(Some(server_shutdown_tx))),
         server_task: Arc::new(Mutex::new(Some(server_task))),

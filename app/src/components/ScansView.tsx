@@ -49,7 +49,7 @@ function formatTimestamp(locale: string, epochMs: number): string {
 function statusBadgeClass(status: ScanStatusDto): string {
   switch (status) {
     case "running":
-      return "border-[var(--accent)]/40 bg-[var(--accent)]/15 text-[var(--accent)]";
+      return "border-[var(--accent)]/40 bg-[var(--accent)]/15 text-[var(--accent-text)]";
     case "paused":
     case "interrupted":
       return "border-[var(--warning)]/40 bg-[var(--warning-bg)] text-[var(--warning)]";
@@ -393,7 +393,7 @@ export function ScansView({
           scans.map((scan) => {
             const live = liveProgressByUlid[scan.scan_ulid];
             const effectiveStatus: ScanStatusDto = live?.status ?? scan.status;
-            const isBusy = busyScanUlid === scan.scan_ulid;
+            const isBusy = busyScanUlid !== null;
             const title = scan.display_name ?? scan.scan_ulid;
             const overview = expandedOverview[scan.scan_ulid];
             const isLoadingOverview = loadingOverviewUlid === scan.scan_ulid;

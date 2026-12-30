@@ -438,4 +438,104 @@ describe("ScansView", () => {
       await screen.findByText(/Ресурс временно занят/),
     ).toBeInTheDocument();
   });
+
+  it("uses --accent-text on running status badge and disables all scan action buttons while an action is in flight", async () => {
+    let resolvePause!: () => void;
+    const pausePending = new Promise<void>((resolve) => {
+      resolvePause = resolve;
+    });
+
+    const scanRunning: ScanListItemDto = {
+      scan_ulid: "01JSCAN_RUN_A",
+      display_name: "Scan A",
+      status: "running",
+      created_at_ms: 1735689600000,
+      updated_at_ms: 1735689600000,
+      targets: ["/data/a"],
+      objects_scanned: 1,
+      objects_affected: 0,
+      objects_errored: 0,
+      total_findings: 0,
+      active: true,
+    };
+    const scanDone: ScanListItemDto = {
+      scan_ulid: "01JSCAN_DONE_B",
+      display_name: "Scan B",
+      status: "completed",
+      created_at_ms: 1735689500000,
+      updated_at_ms: 1735689550000,
+      targets: ["/data/b"],
+      objects_scanned: 2,
+      objects_affected: 0,
+      objects_errored: 0,
+      total_findings: 0,
+      active: false,
+    };
+
+    const fetchImpl = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+
+        if (method === "GET" && url === "/api/v1/scans") {
+          return new Response(
+            JSON.stringify({ items: [scanRunning, scanDone] }),
+            { status: 200 },
+          );
+        }
+
+        if (method === "POST" && url.endsWith("/pause")) {
+          await pausePending;
+          return new Response(
+            JSON.stringify({ scan_ulid: "01JSCAN_RUN_A", status: "paused" }),
+            { status: 200 },
+          );
+        }
+
+        return new Response("not found", { status: 404 });
+      },
+    );
+
+    const client = new ApiClient({
+      isTauri: () => false,
+      getWindowHash: () => "",
+      fetchImpl,
+    });
+
+    render(
+      <I18nProvider locale="ru">
+        <ScansView
+          client={client}
+          dialogs={makeWebDialogs()}
+          liveProgressByUlid={{}}
+        />
+      </I18nProvider>,
+    );
+
+    await screen.findByText("Scan A");
+
+    const runningBadge = screen.getByText("Выполняется");
+    expect(runningBadge.className).toContain("text-[var(--accent-text)]");
+
+    const pauseBtn = screen.getByRole("button", { name: "Пауза" });
+    const cancelBtn = screen.getByRole("button", { name: "Стоп" });
+    const deleteBtn = screen.getByRole("button", { name: "Удалить" });
+
+    expect(deleteBtn).not.toBeDisabled();
+    fireEvent.click(pauseBtn);
+
+    await waitFor(() => {
+      expect(pauseBtn).toBeDisabled();
+      expect(cancelBtn).toBeDisabled();
+      expect(deleteBtn).toBeDisabled();
+    });
+
+    resolvePause();
+
+    await waitFor(() => {
+      expect(pauseBtn).not.toBeDisabled();
+      expect(cancelBtn).not.toBeDisabled();
+      expect(deleteBtn).not.toBeDisabled();
+    });
+  });
 });

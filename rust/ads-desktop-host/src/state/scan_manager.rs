@@ -178,6 +178,14 @@ impl ScanManager {
             .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
+    /// Clears any previously registered terminal summary callback.
+    pub fn clear_terminal_summary_hook(&self) {
+        *self
+            .on_terminal_summary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Returns a reference to the bounded [`OpenedScanCache`].
     #[must_use]
     pub fn opened_cache(&self) -> &Arc<OpenedScanCache> {
@@ -783,9 +791,8 @@ fn resolve_profile_selector(
             "profile selector must not contain path separators".to_owned(),
         ));
     }
-    ads_config::validate_safe_id(selector).map_err(|err| {
-        HostError::InvalidInput(ads_app::sanitize_error_or_detail_text(&err.to_string()))
-    })?;
+    ads_config::validate_safe_id(selector)
+        .map_err(|_| HostError::InvalidInput("invalid profile selector".to_owned()))?;
 
     let profile_path = workspace
         .paths()
@@ -1028,7 +1035,7 @@ mod tests {
     fn resolve_profile_selector_handles_default_custom_symlinks_and_invalid_ids() {
         let (_dir, workspace) = open_test_workspace();
 
-        for bad in ["a/b", "../etc", "..", r"a\b", "", "."] {
+        for bad in ["a/b", "../etc", "..", r"a\b", "", ".", "secret\0token"] {
             let err = resolve_profile_selector(&workspace, bad)
                 .expect_err("expected invalid profile selector");
             assert!(
@@ -1036,7 +1043,18 @@ mod tests {
                 "unexpected error for {bad:?}: {err:?}"
             );
             assert_eq!(err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                !err.to_string().contains("secret"),
+                "raw profile selector must not leak into error message: {err}"
+            );
         }
+
+        let static_err = resolve_profile_selector(&workspace, "..")
+            .expect_err("expected invalid profile selector");
+        assert_eq!(
+            static_err.to_api_error().message,
+            "invalid profile selector"
+        );
 
         // Built-in "default" profile without profiles/default.toml resolves to None
         // so ads-app uses the workspace's active default plan_state without CWD fallback.

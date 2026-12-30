@@ -86,6 +86,34 @@ pub fn run_web_mode(config: WebModeConfig) -> Result<(), HostError> {
     rt.block_on(run_primary_web_host(mode, config, guard))
 }
 
+type UiCallback = Arc<dyn Fn() + Send + Sync>;
+
+fn build_open_ui_callbacks(
+    open_browser: bool,
+    launch_target: Arc<OnceLock<(u16, Arc<SessionAuth>)>>,
+    opener: Arc<dyn Fn(&str) + Send + Sync>,
+) -> (UiCallback, UiCallback) {
+    let open_browser_now: UiCallback = Arc::new(move || {
+        if let Some((port, auth)) = launch_target.get() {
+            let token = auth.issue_bootstrap_token();
+            let url = format!("http://127.0.0.1:{port}/#bootstrap={token}");
+            opener(&url);
+        }
+    });
+
+    let on_auto_open: UiCallback = {
+        let open_browser_now = Arc::clone(&open_browser_now);
+        Arc::new(move || {
+            if !open_browser {
+                return;
+            }
+            open_browser_now();
+        })
+    };
+
+    (open_browser_now, on_auto_open)
+}
+
 async fn run_primary_web_host(
     mode: ads_config::WorkspaceMode,
     config: WebModeConfig,
@@ -100,76 +128,29 @@ async fn run_primary_web_host(
     )?);
 
     let launch_target: Arc<OnceLock<(u16, Arc<SessionAuth>)>> = Arc::new(OnceLock::new());
-    let open_browser = config.open_browser;
-    let open_ui: Arc<dyn Fn() + Send + Sync> = {
-        let launch_target = Arc::clone(&launch_target);
-        Arc::new(move || {
-            if !open_browser {
-                return;
-            }
-            if let Some((port, auth)) = launch_target.get() {
-                let token = auth.issue_bootstrap_token();
-                let url = format!("http://127.0.0.1:{port}/#bootstrap={token}");
-                let _ = open::that_detached(&url);
-            }
-        })
-    };
+    let (open_browser_now, on_auto_open) = build_open_ui_callbacks(
+        config.open_browser,
+        Arc::clone(&launch_target),
+        Arc::new(|url| {
+            let _ = open::that_detached(url);
+        }),
+    );
 
     let (quit_tx, mut quit_rx) = watch::channel(false);
     let quit_tx = Arc::new(quit_tx);
-    let on_quit: Arc<dyn Fn() + Send + Sync> = {
+    let on_quit: UiCallback = {
         let quit_tx = Arc::clone(&quit_tx);
         Arc::new(move || {
             let _ = quit_tx.send(true);
         })
     };
 
-    let initial_locale = state.prefs.load_or_default().unwrap_or_default().locale;
-    let tray = Arc::new(
-        TrayController::start_with_availability_flag(
-            initial_locale,
-            TrayCallbacks {
-                on_open_ui: Arc::clone(&open_ui),
-                on_quit,
-            },
-            state.tray_available_flag(),
-        )
-        .await,
-    );
-    state.set_tray_available(tray.tray_available());
-    wire_terminal_summary_notifications(&state, &tray);
-
-    let result = serve_web_host_until_shutdown(
-        &state,
-        &mut guard,
-        &focus_token,
-        &launch_target,
-        &open_ui,
-        &mut quit_rx,
-        config,
-    )
-    .await;
-
-    // Always tear down the tray handle before dropping the lock/focus guard on every exit path.
-    tray.shutdown_async().await;
-    drop(guard);
-
-    result
-}
-
-async fn serve_web_host_until_shutdown(
-    state: &Arc<HostState>,
-    guard: &mut PrimaryInstanceGuard,
-    focus_token: &str,
-    launch_target: &Arc<OnceLock<(u16, Arc<SessionAuth>)>>,
-    open_ui: &Arc<dyn Fn() + Send + Sync>,
-    quit_rx: &mut watch::Receiver<bool>,
-    config: WebModeConfig,
-) -> Result<(), HostError> {
+    // Bind the HTTP server, start serving, and write `.desktop.focus` BEFORE tray registration
+    // so a 2s StatusNotifierWatcher timeout cannot starve a secondary instance's 600ms focus retry.
     let server = BoundServer::bind(
-        Arc::clone(state),
+        Arc::clone(&state),
         ServerConfig {
-            on_focus: Some(Arc::clone(open_ui)),
+            on_focus: Some(Arc::clone(&on_auto_open)),
             spa_dir: config.spa_dir,
             ..ServerConfig::default()
         },
@@ -179,13 +160,6 @@ async fn serve_web_host_until_shutdown(
     let port = server.port();
     let base_url = server.base_url();
     let _ = launch_target.set((port, server.auth()));
-    guard.write_focus_record(port, focus_token)?;
-
-    // Print ONLY the safe loopback base URL (never bootstrap, session, or focus tokens).
-    println!("{base_url}");
-    if config.open_browser {
-        (open_ui)();
-    }
 
     let (server_shutdown_tx, mut server_shutdown_rx) = watch::channel(false);
     let mut server_task = tokio::spawn(async move {
@@ -200,8 +174,35 @@ async fn serve_web_host_until_shutdown(
             .await
     });
 
+    if let Err(err) = guard.write_focus_record(port, &focus_token) {
+        let _ = server_shutdown_tx.send(true);
+        let _ = server_task.await;
+        return Err(err);
+    }
+
+    // Print ONLY the safe loopback base URL (never bootstrap, session, or focus tokens).
+    println!("{base_url}");
+    if config.open_browser {
+        (on_auto_open)();
+    }
+
+    let initial_locale = state.prefs.load_or_default().unwrap_or_default().locale;
+    let tray = Arc::new(
+        TrayController::start_with_availability_flag(
+            initial_locale,
+            TrayCallbacks {
+                on_open_ui: open_browser_now,
+                on_quit,
+            },
+            state.tray_available_flag(),
+        )
+        .await,
+    );
+    state.set_tray_available(tray.tray_available());
+    wire_terminal_summary_notifications(&state, &tray);
+
     let early_server_result = tokio::select! {
-        () = wait_for_shutdown_trigger(quit_rx) => None,
+        () = wait_for_shutdown_trigger(&mut quit_rx) => None,
         res = &mut server_task => Some(res),
     };
 
@@ -224,6 +225,12 @@ async fn serve_web_host_until_shutdown(
     };
 
     force_exit_task.abort();
+
+    // Always clear hooks and tear down the tray handle before dropping the lock/focus guard.
+    state.scans().clear_terminal_summary_hook();
+    tray.shutdown_async().await;
+    drop(tray);
+    drop(guard);
 
     join_res.map_err(|_| HostError::Io(std::io::Error::other("HTTP server task panicked")))?
 }
@@ -269,7 +276,10 @@ async fn wait_for_shutdown_trigger(quit_rx: &mut watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::WebModeConfig;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use super::{WebModeConfig, build_open_ui_callbacks};
+    use crate::http_server::SessionAuth;
 
     #[test]
     fn default_web_mode_config_opens_browser() {
@@ -278,5 +288,37 @@ mod tests {
         assert!(!cfg.portable);
         assert!(cfg.workspace.is_none());
         assert!(cfg.spa_dir.is_none());
+    }
+
+    #[test]
+    fn tray_open_ui_opens_browser_even_when_no_open_is_set() {
+        let auth = Arc::new(SessionAuth::generate().expect("session auth"));
+        let launch_target: Arc<OnceLock<(u16, Arc<SessionAuth>)>> = Arc::new(OnceLock::new());
+        let _ = launch_target.set((43210, Arc::clone(&auth)));
+
+        let launched_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let launch_fn = {
+            let launched_urls = Arc::clone(&launched_urls);
+            Arc::new(move |url: &str| {
+                launched_urls.lock().expect("lock").push(url.to_owned());
+            })
+        };
+
+        let (on_tray_open_ui, on_auto_open) =
+            build_open_ui_callbacks(false, Arc::clone(&launch_target), launch_fn);
+
+        // `--no-open` suppresses startup/focus auto-open.
+        on_auto_open();
+        assert!(launched_urls.lock().expect("lock").is_empty());
+
+        // Explicit tray "Open UI" click ALWAYS issues a fresh bootstrap token and opens browser.
+        on_tray_open_ui();
+        let urls = launched_urls.lock().expect("lock");
+        assert_eq!(urls.len(), 1);
+        let token = urls[0]
+            .strip_prefix("http://127.0.0.1:43210/#bootstrap=")
+            .expect("bootstrap url prefix");
+        assert_eq!(token.len(), 64);
+        assert!(auth.exchange_bootstrap_token(token));
     }
 }

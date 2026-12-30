@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tempfile::NamedTempFile;
 
@@ -17,9 +17,10 @@ pub const DESKTOP_PREFS_FILE_NAME: &str = "desktop.toml";
 pub const DESKTOP_PREFS_SCHEMA_VERSION: u32 = 1;
 
 /// Thread-safe, atomic store for `<config_dir>/desktop.toml`.
+#[derive(Clone)]
 pub struct DesktopPrefsStore {
     path: PathBuf,
-    write_lock: Mutex<()>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for DesktopPrefsStore {
@@ -36,7 +37,7 @@ impl DesktopPrefsStore {
     pub fn new(config_dir: impl Into<PathBuf>) -> Self {
         Self {
             path: config_dir.into().join(DESKTOP_PREFS_FILE_NAME),
-            write_lock: Mutex::new(()),
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 

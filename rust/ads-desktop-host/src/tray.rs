@@ -105,14 +105,19 @@ pub const fn should_close_to_tray(prefs_close_to_tray: bool, tray_available: boo
 
 /// Wires [`HostState::scans`] terminal summary callbacks to update the tray tooltip
 /// and emit privacy-safe OS notifications when enabled in preferences.
+///
+/// Captures a cloned [`crate::prefs::DesktopPrefsStore`] and a `Weak<TrayController>`
+/// (never a strong `Arc<HostState>` or `Arc<TrayController>`) so no reference cycle is formed.
 pub fn wire_terminal_summary_notifications(state: &Arc<HostState>, tray: &Arc<TrayController>) {
-    let tray_for_hook = Arc::clone(tray);
-    let state_for_hook = Arc::clone(state);
+    let tray_weak = Arc::downgrade(tray);
+    let prefs_store = state.prefs.clone();
     state
         .scans()
         .set_terminal_summary_hook(Arc::new(move |summary| {
-            let prefs = state_for_hook.prefs.load_or_default().unwrap_or_default();
-            tray_for_hook.update_summary(Some(&summary), prefs.locale);
+            let prefs = prefs_store.load_or_default().unwrap_or_default();
+            if let Some(tray) = tray_weak.upgrade() {
+                tray.update_summary(Some(&summary), prefs.locale);
+            }
             if prefs.notifications_enabled {
                 if let Some(payload) = format_notification(&summary, prefs.locale) {
                     send_os_notification(&payload);
@@ -393,15 +398,6 @@ impl TrayController {
 
         let open_id = open_item.id().clone();
         let quit_id = quit_item.id().clone();
-        let on_open = Arc::clone(&callbacks.on_open_ui);
-        let on_quit = Arc::clone(&callbacks.on_quit);
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            if event.id == open_id {
-                on_open();
-            } else if event.id == quit_id {
-                on_quit();
-            }
-        }));
 
         let built = TrayIconBuilder::new()
             .with_tooltip(&initial_tooltip)
@@ -410,6 +406,15 @@ impl TrayController {
             .build();
 
         if let Ok(tray_icon) = built {
+            let on_open = Arc::clone(&callbacks.on_open_ui);
+            let on_quit = Arc::clone(&callbacks.on_quit);
+            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                if event.id == open_id {
+                    on_open();
+                } else if event.id == quit_id {
+                    on_quit();
+                }
+            }));
             tray_available.store(true, Ordering::SeqCst);
             Self {
                 tray_available,
@@ -541,6 +546,7 @@ impl TrayController {
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
+            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
             if let Some(dispatcher) = self.main_thread_dispatcher.as_ref() {
                 let tray_icon = Arc::clone(&self.tray_icon);
                 let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -574,6 +580,7 @@ impl TrayController {
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
+            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
             if let Some(dispatcher) = self.main_thread_dispatcher.as_ref() {
                 let tray_icon = Arc::clone(&self.tray_icon);
                 dispatcher(Box::new(move || {
@@ -684,5 +691,49 @@ mod tests {
         let controller = TrayController::disabled(LocaleDto::En);
         controller.shutdown_async().await;
         assert!(!controller.tray_available());
+    }
+
+    #[test]
+    fn wire_terminal_summary_notifications_breaks_strong_arc_cycle() {
+        use std::sync::Arc;
+
+        use ads_config::WorkspaceMode;
+        use tempfile::tempdir;
+
+        use super::wire_terminal_summary_notifications;
+        use crate::dto::TransportModeDto;
+        use crate::instance::generate_hex_token_256;
+        use crate::state::HostState;
+
+        let dir = tempdir().expect("temp workspace");
+        let state = Arc::new(
+            HostState::open(
+                WorkspaceMode::Portable {
+                    root: dir.path().to_path_buf(),
+                },
+                TransportModeDto::Web,
+                false,
+                generate_hex_token_256().expect("focus token"),
+            )
+            .expect("open workspace"),
+        );
+        let tray = Arc::new(TrayController::disabled(LocaleDto::En));
+
+        wire_terminal_summary_notifications(&state, &tray);
+
+        let state_weak = Arc::downgrade(&state);
+        let tray_weak = Arc::downgrade(&tray);
+
+        drop(tray);
+        assert!(
+            tray_weak.upgrade().is_none(),
+            "hook must not hold a strong Arc<TrayController>"
+        );
+
+        drop(state);
+        assert!(
+            state_weak.upgrade().is_none(),
+            "hook must not create a strong Arc<HostState> cycle"
+        );
     }
 }
