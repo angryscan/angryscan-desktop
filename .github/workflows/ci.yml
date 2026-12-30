@@ -5,37 +5,240 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  rust-host:
-    name: Rust Host Check
+  resolve-angryscan:
+    name: Resolve angryscan ref
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - name: Check Rust host
+      - name: Resolve paired angryscan/angryscan branch
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [ -f rust/Cargo.toml ]; then
-            cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-            cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-            cargo test --manifest-path rust/Cargo.toml --workspace
-          else
-            echo "No Rust host crate yet; skipping."
+          set -euo pipefail
+
+          UPSTREAM_URL="https://github.com/angryscan/angryscan.git"
+
+          if ! git ls-remote --exit-code --heads "$UPSTREAM_URL" -- "refs/heads/main" >/dev/null; then
+            echo "::error::Failed to verify refs/heads/main in $UPSTREAM_URL"
+            exit 1
           fi
 
-  web-ui:
-    name: Web UI Lint, Typecheck & Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Check Web UI
-        run: |
-          if [ -f app/package.json ]; then
-            echo "Web UI CI step will run lint, typecheck, and tests once app/package.json is initialized."
-          else
-            echo "No Web UI project yet; skipping."
+          RESOLVED_REF="main"
+          REASON="Defaulting to main"
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" = "$BASE_REPO" ] && [ -n "$HEAD_REF" ] && [ "$HEAD_REF" != "main" ]; then
+            if git ls-remote --heads "$UPSTREAM_URL" -- "refs/heads/$HEAD_REF" \
+              | awk -v target="refs/heads/$HEAD_REF" '$2 == target { found = 1 } END { exit !found }'; then
+              RESOLVED_REF="$HEAD_REF"
+              REASON="Matched paired branch in angryscan/angryscan for same-repo PR"
+              echo "::warning::Using paired angryscan/angryscan branch '$HEAD_REF' instead of 'main'. Remember to click 'Re-run all jobs' after the angryscan PR is merged."
+            else
+              REASON="No matching branch '$HEAD_REF' in angryscan/angryscan; falling back to main"
+            fi
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            REASON="Fork pull request; always using main"
           fi
+
+          echo "ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Resolved \`angryscan/angryscan\` ref"
+            echo "- **Ref:** \`$RESOLVED_REF\`"
+            echo "- **Reason:** $REASON"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  web-ui:
+    name: Web UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout angryscan-desktop
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: app
+        run: npm run typecheck
+
+      - name: Lint
+        working-directory: app
+        run: npm run lint
+
+      - name: Test
+        working-directory: app
+        run: npm test
+
+      - name: Build
+        working-directory: app
+        run: npm run build
+
+      - name: Upload Web UI dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-ui-dist
+          path: app/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  rust-host:
+    name: Rust Host
+    needs: [resolve-angryscan, web-ui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout angryscan-desktop
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-desktop
+
+      - name: Checkout angryscan
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          ref: ${{ needs.resolve-angryscan.outputs.ref }}
+          path: angryscan
+
+      - name: Download Web UI dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-ui-dist
+          path: angryscan-desktop/app/dist
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-desktop/rust
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check formatting
+        working-directory: angryscan-desktop/rust
+        run: cargo fmt --all -- --check
+
+      - name: Check licenses and bans
+        working-directory: angryscan-desktop/rust
+        run: cargo deny --config ../deny.toml check licenses bans
+
+      - name: Clippy (default features, embed-spa)
+        working-directory: angryscan-desktop/rust
+        run: cargo clippy -p ads-desktop-host --all-targets -- -D warnings
+
+      - name: Clippy (no default features)
+        working-directory: angryscan-desktop/rust
+        run: cargo clippy -p ads-desktop-host --no-default-features --all-targets -- -D warnings
+
+      - name: Test ads-desktop-host
+        working-directory: angryscan-desktop/rust
+        run: cargo test -p ads-desktop-host
+
+      - name: Build angryscan-web (release)
+        working-directory: angryscan-desktop/rust
+        run: cargo build --release -p ads-desktop-host --bin angryscan-web
+
+      - name: Audit angryscan-web dynamic libraries
+        working-directory: angryscan-desktop/rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          LDD_OUTPUT="$(ldd target/release/angryscan-web)"
+          printf '%s\n' "$LDD_OUTPUT"
+          if printf '%s\n' "$LDD_OUTPUT" | grep -iE 'webkit2gtk|javascriptcoregtk|libgtk|appindicator|libdbus'; then
+            echo "::error::angryscan-web links forbidden GUI/WebKitGTK/DBus shared libraries"
+            exit 1
+          fi
+
+  tauri-build:
+    name: Tauri Build (${{ matrix.os }})
+    needs: [resolve-angryscan, web-ui]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout angryscan-desktop
+        uses: actions/checkout@v7
+        with:
+          path: angryscan-desktop
+
+      - name: Checkout angryscan
+        uses: actions/checkout@v7
+        with:
+          repository: angryscan/angryscan
+          ref: ${{ needs.resolve-angryscan.outputs.ref }}
+          path: angryscan
+
+      - name: Download Web UI dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-ui-dist
+          path: angryscan-desktop/app/dist
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: angryscan-desktop/rust
+
+      - name: Clippy workspace
+        working-directory: angryscan-desktop/rust
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check ads-desktop-tauri
+        working-directory: angryscan-desktop/rust
+        shell: bash
+        run: cargo check -p ads-desktop-tauri
+
+      - name: Test ads-desktop-tauri
+        working-directory: angryscan-desktop/rust
+        shell: bash
+        run: cargo test -p ads-desktop-tauri
