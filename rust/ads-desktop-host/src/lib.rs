@@ -7,6 +7,7 @@
 
 pub mod dto;
 pub mod fs_browser;
+pub mod http_server;
 pub mod instance;
 pub mod packs;
 pub mod prefs;
