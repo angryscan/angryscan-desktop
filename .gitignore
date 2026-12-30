@@ -1,17 +1,12 @@
-# Flutter / Dart build artifacts
-.dart_tool/
-.flutter-plugins
-.flutter-plugins-dependencies
-.pub-cache/
-.pub/
-/app/build/
-**/build/
-*.iml
-*.ipr
-*.iws
+# Web UI (React 19 + TypeScript + Vite)
+node_modules/
+app/dist/
+.vite/
+*.tsbuildinfo
 
-# Rust FFI bridge build artifacts
-/rust/target/
+# Rust workspace (Tauri v2 + ads-desktop-host)
+rust/target/
+rust/ads-desktop-tauri/gen/
 **/*.rs.bk
 *.pdb
 

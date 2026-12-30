@@ -1,0 +1,25 @@
+[package]
+name = "ads-desktop-tauri"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Thin Tauri v2 native desktop shell for Angry Data Scanner"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "angryscan-desktop"
+path = "src/main.rs"
+
+[dependencies]
+ads-desktop-host = { version = "0.1.0", path = "../ads-desktop-host" }
+tauri = { workspace = true }
+tauri-plugin-dialog = { workspace = true }
+
+[build-dependencies]
+tauri-build = { workspace = true }
