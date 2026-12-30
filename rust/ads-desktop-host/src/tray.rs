@@ -17,10 +17,34 @@ use crate::state::HostState;
 pub const TRAY_WATCHER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Application identifier advertised to the desktop status notifier watcher.
+#[cfg(target_os = "linux")]
 const TRAY_APP_ID: &str = "org.angryscan.desktop";
 
 /// Application title shown in the system tray.
+#[cfg(target_os = "linux")]
 const TRAY_APP_TITLE: &str = "Angry Data Scanner";
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+static NEXT_TRAY_SLOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+thread_local! {
+    /// Native `tray-icon` handles are `!Send` (`Rc<RefCell<...>>`) and MUST stay pinned
+    /// to the native UI main thread while `TrayController` remains `Send + Sync`.
+    static MAIN_THREAD_TRAYS: std::cell::RefCell<std::collections::HashMap<u64, tray_icon::TrayIcon>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn remove_main_thread_tray(slot_id: u64) {
+    MAIN_THREAD_TRAYS.with(|cell| {
+        let mut trays = cell.borrow_mut();
+        trays.remove(&slot_id);
+        if trays.is_empty() {
+            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
+        }
+    });
+}
 
 /// Dispatcher callback used on Windows/macOS to marshal `tray-icon` mutations and drops
 /// onto the native UI main thread driven by a Win32 / `CFRunLoop` event loop.
@@ -254,7 +278,7 @@ pub struct TrayController {
     #[cfg(target_os = "linux")]
     cmd_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<KsniCommand>>>>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    tray_icon: Arc<Mutex<Option<tray_icon::TrayIcon>>>,
+    tray_slot_id: std::sync::atomic::AtomicU64,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     main_thread_dispatcher: Option<MainThreadDispatcher>,
 }
@@ -293,7 +317,7 @@ impl TrayController {
             #[cfg(target_os = "linux")]
             cmd_tx: Arc::new(Mutex::new(None)),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            tray_icon: Arc::new(Mutex::new(None)),
+            tray_slot_id: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             main_thread_dispatcher: None,
         }
@@ -406,8 +430,12 @@ impl TrayController {
             .build();
 
         if let Ok(tray_icon) = built {
-            let on_open = Arc::clone(&callbacks.on_open_ui);
-            let on_quit = Arc::clone(&callbacks.on_quit);
+            let slot_id = NEXT_TRAY_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+            MAIN_THREAD_TRAYS.with(|cell| {
+                cell.borrow_mut().insert(slot_id, tray_icon);
+            });
+            let on_open = callbacks.on_open_ui;
+            let on_quit = callbacks.on_quit;
             MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
                 if event.id == open_id {
                     on_open();
@@ -419,7 +447,7 @@ impl TrayController {
             Self {
                 tray_available,
                 tooltip: Arc::new(Mutex::new(initial_tooltip)),
-                tray_icon: Arc::new(Mutex::new(Some(tray_icon))),
+                tray_slot_id: std::sync::atomic::AtomicU64::new(slot_id),
                 main_thread_dispatcher: Some(main_thread_dispatcher),
             }
         } else {
@@ -431,6 +459,7 @@ impl TrayController {
     /// main-thread event loop and [`Self::start_sync_with_dispatcher`]. Without one (e.g.,
     /// standalone headless `angryscan-web`), returns a disabled controller (`tray_available = false`).
     #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[allow(clippy::unused_async)]
     pub async fn start(locale: LocaleDto, _callbacks: TrayCallbacks) -> Self {
         Self::disabled(locale)
     }
@@ -438,6 +467,7 @@ impl TrayController {
     /// See [`Self::start`]: returns a disabled controller (`tray_available = false`) when no
     /// native main-thread event loop dispatcher is provided.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[allow(clippy::unused_async)]
     pub async fn start_with_availability_flag(
         locale: LocaleDto,
         _callbacks: TrayCallbacks,
@@ -448,12 +478,14 @@ impl TrayController {
 
     /// Fallback for unsupported targets.
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[allow(clippy::unused_async)]
     pub async fn start(locale: LocaleDto, _callbacks: TrayCallbacks) -> Self {
         Self::disabled(locale)
     }
 
     /// Fallback for unsupported targets with a shared availability flag.
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[allow(clippy::unused_async)]
     pub async fn start_with_availability_flag(
         locale: LocaleDto,
         _callbacks: TrayCallbacks,
@@ -508,16 +540,23 @@ impl TrayController {
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            if let Some(dispatcher) = self.main_thread_dispatcher.as_ref() {
-                let tray_icon = Arc::clone(&self.tray_icon);
+            let slot_id = self.tray_slot_id.load(Ordering::SeqCst);
+            if let (Some(slot_id), Some(dispatcher)) = (
+                std::num::NonZeroU64::new(slot_id),
+                self.main_thread_dispatcher.as_ref(),
+            ) {
+                let slot_id = slot_id.get();
                 let flag = Arc::clone(&self.tray_available);
                 dispatcher(Box::new(move || {
-                    let guard = tray_icon.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(icon) = guard.as_ref() {
-                        if icon.set_tooltip(Some(&next_tooltip)).is_err() {
+                    MAIN_THREAD_TRAYS.with(|cell| {
+                        let failed = cell
+                            .borrow()
+                            .get(&slot_id)
+                            .is_some_and(|icon| icon.set_tooltip(Some(&next_tooltip)).is_err());
+                        if failed {
                             flag.store(false, Ordering::SeqCst);
                         }
-                    }
+                    });
                 }));
             }
         }
@@ -546,15 +585,15 @@ impl TrayController {
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
-            if let Some(dispatcher) = self.main_thread_dispatcher.as_ref() {
-                let tray_icon = Arc::clone(&self.tray_icon);
+            let slot_id = self.tray_slot_id.swap(0, Ordering::SeqCst);
+            if let (Some(slot_id), Some(dispatcher)) = (
+                std::num::NonZeroU64::new(slot_id),
+                self.main_thread_dispatcher.as_ref(),
+            ) {
+                let slot_id = slot_id.get();
                 let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
                 dispatcher(Box::new(move || {
-                    let _ = tray_icon
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take();
+                    remove_main_thread_tray(slot_id);
                     let _ = ack_tx.send(());
                 }));
                 let _ = tokio::time::timeout(TRAY_WATCHER_TIMEOUT, ack_rx).await;
@@ -580,14 +619,14 @@ impl TrayController {
 
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
-            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
-            if let Some(dispatcher) = self.main_thread_dispatcher.as_ref() {
-                let tray_icon = Arc::clone(&self.tray_icon);
+            let slot_id = self.tray_slot_id.swap(0, Ordering::SeqCst);
+            if let (Some(slot_id), Some(dispatcher)) = (
+                std::num::NonZeroU64::new(slot_id),
+                self.main_thread_dispatcher.as_ref(),
+            ) {
+                let slot_id = slot_id.get();
                 dispatcher(Box::new(move || {
-                    let _ = tray_icon
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take();
+                    remove_main_thread_tray(slot_id);
                 }));
             }
         }
@@ -600,6 +639,12 @@ mod tests {
 
     use super::{TRAY_WATCHER_TIMEOUT, TrayController, format_tray_tooltip, should_close_to_tray};
     use crate::dto::LocaleDto;
+
+    #[test]
+    fn tray_controller_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TrayController>();
+    }
 
     #[test]
     fn should_close_to_tray_suppresses_when_tray_unavailable() {
