@@ -765,4 +765,110 @@ mod tests {
             assert!(outside.exists());
         }
     }
+
+    #[tokio::test]
+    async fn import_pack_rolls_back_file_and_trust_when_reload_packs_fails() {
+        let (_dir, workspace) = open_test_workspace();
+        let packs_lock = Arc::new(Mutex::new(()));
+
+        let key1 = SigningKey::from_bytes(&[31u8; 32]);
+        let key1_hex = hex::encode(key1.verifying_key().to_bytes());
+        let key2 = SigningKey::from_bytes(&[42u8; 32]);
+        let key2_hex = hex::encode(key2.verifying_key().to_bytes());
+        let key3 = SigningKey::from_bytes(&[53u8; 32]);
+        let key3_hex = hex::encode(key3.verifying_key().to_bytes());
+
+        // Seed an existing valid pack so we can test both overwrite-rollback and new-file-rollback.
+        let original_bytes = build_signed_pack_bytes(&key1, "rollback-pack", "1.0.0");
+        import_pack(
+            Arc::clone(&workspace),
+            Arc::clone(&packs_lock),
+            original_bytes.clone(),
+            Some(key1_hex.clone()),
+            None,
+        )
+        .await
+        .expect("seed existing pack");
+
+        let packs_dir = workspace.paths().packs_dir();
+        let existing_path = packs_dir.join("rollback-pack-1.0.0.adspack");
+        assert_eq!(
+            fs::read(&existing_path).expect("read seeded pack"),
+            original_bytes
+        );
+
+        // Place a corrupt `.adspack` in `packs/` so `workspace.reload_packs()` fails after persist.
+        fs::write(packs_dir.join("corrupt-9.9.9.adspack"), b"not-a-valid-pack")
+            .expect("write corrupt pack");
+
+        // Case 1: Overwriting an existing pack with a new signing key fails reload ->
+        // original `.adspack` bytes and `trust.toml` must be restored.
+        let replacement_bytes = build_signed_pack_bytes(&key2, "rollback-pack", "1.0.0");
+        assert_ne!(replacement_bytes, original_bytes);
+        let overwrite_err = import_pack(
+            Arc::clone(&workspace),
+            Arc::clone(&packs_lock),
+            replacement_bytes,
+            Some(key2_hex.clone()),
+            None,
+        )
+        .await
+        .expect_err("overwrite import must fail when reload_packs fails");
+        assert!(
+            !matches!(overwrite_err, HostError::PackUntrustedKey { .. }),
+            "expected reload failure, got {overwrite_err:?}"
+        );
+        assert_eq!(
+            fs::read(&existing_path).expect("read restored pack"),
+            original_bytes
+        );
+        assert_eq!(
+            workspace
+                .store()
+                .load_or_default_trust()
+                .expect("load trust after overwrite rollback")
+                .trusted_pubkeys,
+            vec![key1_hex.clone()]
+        );
+
+        // Case 2: Importing a brand-new pack with a new signing key fails reload ->
+        // newly persisted `.adspack` file must be removed and `trust.toml` restored.
+        let fresh_bytes = build_signed_pack_bytes(&key3, "fresh-pack", "1.0.0");
+        let fresh_path = packs_dir.join("fresh-pack-1.0.0.adspack");
+        let fresh_err = import_pack(
+            Arc::clone(&workspace),
+            Arc::clone(&packs_lock),
+            fresh_bytes,
+            Some(key3_hex),
+            None,
+        )
+        .await
+        .expect_err("fresh import must fail when reload_packs fails");
+        assert!(
+            !matches!(fresh_err, HostError::PackUntrustedKey { .. }),
+            "expected reload failure, got {fresh_err:?}"
+        );
+        assert!(
+            !fresh_path.exists(),
+            "new pack file must be removed on rollback"
+        );
+        assert_eq!(
+            workspace
+                .store()
+                .load_or_default_trust()
+                .expect("load trust after fresh rollback")
+                .trusted_pubkeys,
+            vec![key1_hex]
+        );
+
+        // Removing the corrupt pack confirms the restored original pack still reloads cleanly.
+        fs::remove_file(packs_dir.join("corrupt-9.9.9.adspack")).expect("remove corrupt pack");
+        workspace
+            .reload_packs()
+            .expect("reload after removing corrupt pack");
+        let listed = list_workspace_packs(&workspace, None);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pack_id, "rollback-pack");
+        assert_eq!(listed[0].file_name, "rollback-pack-1.0.0.adspack");
+    }
 }

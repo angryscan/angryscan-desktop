@@ -218,9 +218,10 @@ impl ScanManager {
             ));
         }
 
-        if let Some(ref selector) = req.profile_selector {
-            validate_profile_selector(&workspace, selector)?;
-        }
+        let resolved_profile_selector = match req.profile_selector.as_deref() {
+            Some(selector) => resolve_profile_selector(&workspace, selector)?,
+            None => None,
+        };
 
         let mut target_paths = Vec::with_capacity(req.targets.len());
         for target in &req.targets {
@@ -238,7 +239,7 @@ impl ScanManager {
 
         let options = StartScanOptions {
             display_name: req.display_name,
-            profile_selector: req.profile_selector,
+            profile_selector: resolved_profile_selector,
             read_plan: Some(read_plan),
             ..StartScanOptions::default()
         };
@@ -349,10 +350,10 @@ impl ScanManager {
         self.opened_cache.evict(&ulid);
 
         let ulid_for_resume = ulid.clone();
-        let (guarded_write, session) = tokio::task::spawn_blocking(move || {
+        let (session, guarded_write) = tokio::task::spawn_blocking(move || {
             let session =
                 ads_app::resume_scan(&workspace, &ulid_for_resume, ResumeScanOptions::default())?;
-            Ok::<_, HostError>((guarded_write, session))
+            Ok::<_, HostError>((session, guarded_write))
         })
         .await
         .map_err(|_| HostError::Io(std::io::Error::other("resume scan task failed")))??;
@@ -761,25 +762,47 @@ fn run_scan_watcher(
     }
 }
 
-fn validate_profile_selector(workspace: &Workspace, selector: &str) -> Result<(), HostError> {
+fn resolve_profile_selector(
+    workspace: &Workspace,
+    selector: &str,
+) -> Result<Option<String>, HostError> {
     if selector.contains('/') || selector.contains('\\') {
         return Err(HostError::InvalidInput(
             "profile selector must not contain path separators".to_owned(),
         ));
     }
-    ads_config::validate_safe_id(selector)?;
+    ads_config::validate_safe_id(selector).map_err(|err| {
+        HostError::InvalidInput(ads_app::sanitize_error_or_detail_text(&err.to_string()))
+    })?;
 
-    if selector != "default" {
-        let profile_path = workspace
-            .paths()
-            .profiles_dir()
-            .join(format!("{selector}.toml"));
-        if !profile_path.is_file() {
-            return Err(HostError::NotFound("profile not found".to_owned()));
+    let profile_path = workspace
+        .paths()
+        .profiles_dir()
+        .join(format!("{selector}.toml"));
+    match std::fs::symlink_metadata(&profile_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(HostError::InvalidInput(
+                    "scan profile must be a regular file".to_owned(),
+                ));
+            }
+            let resolved = profile_path
+                .to_str()
+                .ok_or_else(|| {
+                    HostError::InvalidInput("scan profile path is not valid UTF-8".to_owned())
+                })?
+                .to_owned();
+            Ok(Some(resolved))
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if selector == "default" && workspace.plan_state().profile.id == "default" {
+                Ok(None)
+            } else {
+                Err(HostError::NotFound("scan profile not found".to_owned()))
+            }
+        }
+        Err(err) => Err(HostError::Io(err)),
     }
-
-    Ok(())
 }
 
 fn is_terminal_scan_event(event: &ScanEvent) -> bool {
@@ -910,7 +933,7 @@ fn map_scan_list_item(
 }
 
 fn map_scan_overview(overview: ScanOverview, active: bool) -> ScanOverviewDto {
-    let stats = overview.discovery_stats.unwrap_or(overview.summary.stats);
+    let stats = overview.summary.stats;
     ScanOverviewDto {
         scan_ulid: overview.meta.scan_ulid,
         display_name: overview.meta.display_name,
@@ -931,8 +954,10 @@ fn map_scan_overview(overview: ScanOverview, active: bool) -> ScanOverviewDto {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use ads_app::{
         ScanEvent, ScanLifecycleState, ScanProgressSnapshot, ScanTraySummary, Workspace,
@@ -943,10 +968,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        MAX_SSE_ACTIVE_OBJECTS, ScanManager, map_scan_event_to_sse, validate_profile_selector,
+        MAX_SSE_ACTIVE_OBJECTS, ScanManager, map_scan_event_to_sse, resolve_profile_selector,
     };
     use crate::HostError;
-    use crate::dto::{SseEventDto, StartScanRequestDto};
+    use crate::dto::{ScanStatusDto, SseEventDto, StartScanRequestDto};
     use crate::state::event_hub::EventHub;
 
     fn open_test_workspace() -> (tempfile::TempDir, Arc<Workspace>) {
@@ -958,27 +983,137 @@ mod tests {
         (dir, Arc::new(ws))
     }
 
+    async fn wait_for_terminal_status(
+        rx: &mut tokio::sync::broadcast::Receiver<SseEventDto>,
+        expected_ulid: &str,
+    ) -> ScanStatusDto {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await {
+                    Ok(SseEventDto::ScanStateChanged {
+                        scan_ulid, status, ..
+                    }) if scan_ulid == expected_ulid
+                        && matches!(
+                            status,
+                            ScanStatusDto::Completed
+                                | ScanStatusDto::Paused
+                                | ScanStatusDto::Cancelled
+                                | ScanStatusDto::Failed
+                        ) =>
+                    {
+                        return status;
+                    }
+                    Ok(_) => {}
+                    Err(err) => panic!("SSE channel error while waiting for scan: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for scan to reach terminal state")
+    }
+
     #[test]
-    fn validate_profile_selector_rejects_slashes_and_traversal_and_missing_profiles() {
+    fn resolve_profile_selector_handles_default_custom_symlinks_and_invalid_ids() {
         let (_dir, workspace) = open_test_workspace();
 
-        for bad in ["a/b", "../etc", r"a\b", "", "."] {
-            let err = validate_profile_selector(&workspace, bad)
+        for bad in ["a/b", "../etc", "..", r"a\b", "", "."] {
+            let err = resolve_profile_selector(&workspace, bad)
                 .expect_err("expected invalid profile selector");
             assert!(
-                matches!(err, HostError::InvalidInput(_) | HostError::Config(_)),
+                matches!(err, HostError::InvalidInput(_)),
                 "unexpected error for {bad:?}: {err:?}"
             );
             assert_eq!(err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
         }
 
-        // Built-in "default" profile is permitted without an explicit default.toml file.
-        assert!(validate_profile_selector(&workspace, "default").is_ok());
+        // Built-in "default" profile without profiles/default.toml resolves to None
+        // so ads-app uses the workspace's active default plan_state without CWD fallback.
+        assert_eq!(
+            resolve_profile_selector(&workspace, "default").expect("default selector"),
+            None
+        );
 
         // Unknown profile ID (even if valid safe ID) is rejected as NotFound to prevent CWD fallback.
-        let missing = validate_profile_selector(&workspace, "nonexistent_profile")
+        let missing = resolve_profile_selector(&workspace, "nonexistent_profile")
             .expect_err("missing profile must fail");
         assert!(matches!(missing, HostError::NotFound(_)));
+
+        // Existing custom profile resolves to an explicit path strictly inside profiles_dir().
+        let profiles_dir = workspace.paths().profiles_dir();
+        fs::create_dir_all(&profiles_dir).expect("create profiles dir");
+        let strict_path = profiles_dir.join("strict.toml");
+        fs::write(&strict_path, "id = \"strict\"\n").expect("write strict profile");
+
+        let resolved = resolve_profile_selector(&workspace, "strict")
+            .expect("resolve strict profile")
+            .expect("expected explicit path for custom profile");
+        assert_eq!(Path::new(&resolved), strict_path.as_path());
+        assert_eq!(Path::new(&resolved).parent(), Some(profiles_dir.as_path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = workspace.paths().data_dir().join("outside_profile.toml");
+            fs::write(&outside, "id = \"linked\"\n").expect("write outside profile");
+            let link_path = profiles_dir.join("linked.toml");
+            symlink(&outside, &link_path).expect("create profile symlink");
+
+            let sym_err = resolve_profile_selector(&workspace, "linked")
+                .expect_err("symlink profile must be rejected");
+            assert!(matches!(sym_err, HostError::InvalidInput(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn start_local_scan_succeeds_with_default_and_custom_profile_selectors() {
+        let (_dir, workspace) = open_test_workspace();
+        let target_dir = tempdir().expect("temp scan target");
+        fs::write(target_dir.path().join("sample.txt"), b"hello world").expect("write sample");
+
+        let events = EventHub::new();
+        let mut rx = events.subscribe();
+        let manager = ScanManager::new(events);
+
+        // 1. Fresh workspace without profiles/default.toml with profile_selector = Some("default").
+        let default_resp = manager
+            .start_local_scan(
+                Arc::clone(&workspace),
+                StartScanRequestDto {
+                    targets: vec![target_dir.path().to_string_lossy().into_owned()],
+                    display_name: Some("default-profile-test".to_owned()),
+                    profile_selector: Some("default".to_owned()),
+                    fast_scan: true,
+                },
+            )
+            .await
+            .expect("start_local_scan with Some(\"default\") must succeed");
+        assert_eq!(default_resp.status, ScanStatusDto::Running);
+        let default_final = wait_for_terminal_status(&mut rx, &default_resp.scan_ulid).await;
+        assert_eq!(default_final, ScanStatusDto::Completed);
+
+        // 2. Existing custom profile profiles/strict.toml.
+        let mut strict_profile = workspace.plan_state().profile.clone();
+        strict_profile.id = "strict".to_owned();
+        workspace
+            .store()
+            .save_profile(&strict_profile)
+            .expect("save strict profile");
+
+        let strict_resp = manager
+            .start_local_scan(
+                Arc::clone(&workspace),
+                StartScanRequestDto {
+                    targets: vec![target_dir.path().to_string_lossy().into_owned()],
+                    display_name: Some("strict-profile-test".to_owned()),
+                    profile_selector: Some("strict".to_owned()),
+                    fast_scan: true,
+                },
+            )
+            .await
+            .expect("start_local_scan with Some(\"strict\") must succeed");
+        assert_eq!(strict_resp.status, ScanStatusDto::Running);
+        let strict_final = wait_for_terminal_status(&mut rx, &strict_resp.scan_ulid).await;
+        assert_eq!(strict_final, ScanStatusDto::Completed);
     }
 
     #[tokio::test]
