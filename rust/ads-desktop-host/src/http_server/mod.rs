@@ -148,6 +148,12 @@ impl BoundServer {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    /// Returns the shared [`SessionAuth`] handle for issuing short-lived bootstrap tokens.
+    #[must_use]
+    pub fn auth(&self) -> Arc<SessionAuth> {
+        Arc::clone(&self.auth)
+    }
+
     /// Returns the per-process 256-bit session bearer token (for Tauri IPC bootstrap).
     #[must_use]
     pub fn session_token(&self) -> &str {

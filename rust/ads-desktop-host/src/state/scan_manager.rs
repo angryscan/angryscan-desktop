@@ -133,7 +133,7 @@ pub struct ScanManager {
     active_scans: Arc<Mutex<HashMap<String, ActiveScanEntry>>>,
     opened_cache: Arc<OpenedScanCache>,
     events: EventHub,
-    on_terminal_summary: Option<TerminalSummaryCallback>,
+    on_terminal_summary: Arc<Mutex<Option<TerminalSummaryCallback>>>,
 }
 
 impl fmt::Debug for ScanManager {
@@ -159,15 +159,23 @@ impl ScanManager {
             active_scans: Arc::new(Mutex::new(HashMap::new())),
             opened_cache: Arc::new(OpenedScanCache::default()),
             events,
-            on_terminal_summary: None,
+            on_terminal_summary: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Attaches a callback invoked with the final [`ScanTraySummary`] whenever an active scan finishes.
     #[must_use]
-    pub fn with_terminal_summary_hook(mut self, hook: TerminalSummaryCallback) -> Self {
-        self.on_terminal_summary = Some(hook);
+    pub fn with_terminal_summary_hook(self, hook: TerminalSummaryCallback) -> Self {
+        self.set_terminal_summary_hook(hook);
         self
+    }
+
+    /// Sets or replaces the callback invoked with the final [`ScanTraySummary`] whenever an active scan finishes.
+    pub fn set_terminal_summary_hook(&self, hook: TerminalSummaryCallback) {
+        *self
+            .on_terminal_summary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     /// Returns a reference to the bounded [`OpenedScanCache`].
@@ -613,7 +621,11 @@ impl ScanManager {
         let active_scans = Arc::clone(&self.active_scans);
         let opened_cache = Arc::clone(&self.opened_cache);
         let events = self.events.clone();
-        let on_terminal = self.on_terminal_summary.clone();
+        let on_terminal = self
+            .on_terminal_summary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let thread_prefix: String = ulid.chars().take(8).collect();
         let ulid_for_thread = ulid.clone();
         let session_slot_for_thread = Arc::clone(&session_slot);

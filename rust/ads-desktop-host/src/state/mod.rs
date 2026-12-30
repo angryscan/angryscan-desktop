@@ -144,6 +144,29 @@ impl HostState {
         key_status_for_workspace(&self.workspace)
     }
 
+    /// Returns a reference to the scan manager.
+    #[must_use]
+    pub fn scans(&self) -> &ScanManager {
+        &self.scans
+    }
+
+    /// Returns whether a native system tray icon is currently available.
+    #[must_use]
+    pub fn tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::SeqCst)
+    }
+
+    /// Updates the system tray availability flag.
+    pub fn set_tray_available(&self, available: bool) {
+        self.tray_available.store(available, Ordering::SeqCst);
+    }
+
+    /// Returns a clone of the shared tray availability flag (e.g. to bind directly to a `TrayController`).
+    #[must_use]
+    pub fn tray_available_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tray_available)
+    }
+
     /// Returns the current [`SystemStatusDto`] snapshot (`GET /api/v1/system/status`).
     #[must_use]
     pub fn system_status(&self) -> SystemStatusDto {

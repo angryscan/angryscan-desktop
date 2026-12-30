@@ -73,6 +73,15 @@ pub fn resolve_workspace_mode_from_env(
     resolve_workspace_mode(args, env_workspace.as_deref(), exe_dir.as_deref())
 }
 
+/// Returns the resolved `data_dir` for the given [`WorkspaceMode`].
+#[must_use]
+pub fn workspace_data_dir(mode: &WorkspaceMode) -> PathBuf {
+    WorkspaceStore::from_mode(mode.clone())
+        .paths()
+        .data_dir()
+        .to_path_buf()
+}
+
 /// Reconciles interrupted scans in the given workspace on startup.
 pub fn reconcile_workspace_scans(store: &WorkspaceStore) -> Result<usize, HostError> {
     Ok(ads_app::reconcile_interrupted_scans(store)?)

@@ -6,6 +6,7 @@ app/dist/
 
 # Rust workspace (Tauri v2 + ads-desktop-host)
 rust/target/
+rust/ads-desktop-tauri/gen/
 **/*.rs.bk
 *.pdb
 

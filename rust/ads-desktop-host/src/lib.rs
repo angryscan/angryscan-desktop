@@ -9,9 +9,12 @@ pub mod dto;
 pub mod fs_browser;
 pub mod http_server;
 pub mod instance;
+pub mod notifications;
 pub mod packs;
 pub mod prefs;
 pub mod state;
+pub mod tray;
+pub mod web_runner;
 pub mod workspace_resolve;
 
 use http::StatusCode;
@@ -19,26 +22,11 @@ use thiserror::Error;
 
 use crate::dto::ApiErrorDto;
 
-/// Configuration for running the headless localhost web host (`--app` / `angryscan-web`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostConfig {
-    /// Whether to automatically open the system browser after binding the localhost server.
-    pub open_browser: bool,
-}
-
-impl Default for HostConfig {
-    fn default() -> Self {
-        Self { open_browser: true }
-    }
-}
+pub use web_runner::{WebModeConfig, run_web_mode};
 
 /// Errors returned by the desktop host.
 #[derive(Debug, Error)]
 pub enum HostError {
-    /// Placeholder error variant for unimplemented host operations.
-    #[error("host operation is not yet implemented")]
-    NotImplemented,
-
     /// Client supplied invalid input or failed validation (`422`).
     #[error("invalid input: {0}")]
     InvalidInput(String),
@@ -219,10 +207,6 @@ impl HostError {
             Self::App(app_err) => app_error_to_http_parts(app_err),
             Self::Config(cfg_err) => config_error_to_http_parts(cfg_err),
             Self::Io(io_err) => io_error_to_http_parts(io_err),
-            Self::NotImplemented => (
-                StatusCode::NOT_IMPLEMENTED,
-                ApiErrorDto::internal("Operation is not implemented"),
-            ),
             Self::Serialization(_)
             | Self::PortableExeDirUnavailable
             | Self::FocusFileSymlink
@@ -397,32 +381,11 @@ fn io_error_to_http_parts(io_err: &std::io::Error) -> (StatusCode, ApiErrorDto) 
     }
 }
 
-/// Entrypoint for headless browser mode (`angryscan-web` / `angryscan-desktop --app`).
-///
-/// Full HTTP/SSE server implementation is delivered in Group 3.
-pub fn run_web_mode(_config: HostConfig) -> Result<(), HostError> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use http::StatusCode;
 
-    use super::{HostConfig, HostError, run_web_mode};
-
-    #[test]
-    fn default_host_config_opens_browser() {
-        let config = HostConfig::default();
-        assert!(config.open_browser);
-    }
-
-    #[test]
-    fn run_web_mode_stub_succeeds() {
-        let result = run_web_mode(HostConfig {
-            open_browser: false,
-        });
-        assert!(result.is_ok());
-    }
+    use super::HostError;
 
     #[test]
     fn host_error_maps_status_codes_and_retryable_flags() {
