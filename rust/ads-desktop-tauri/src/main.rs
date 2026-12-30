@@ -7,9 +7,11 @@ use ads_desktop_host::{HostConfig, run_web_mode};
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn configure_linux_webkit_env() {
-    // SAFETY: Invoked at the start of `main` before spawning any threads.
-    unsafe {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: Invoked in `main` before spawning any threads (and only in GUI mode).
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
     }
 }
 
@@ -25,9 +27,6 @@ fn should_dispatch_web_mode(args: &[String]) -> Option<HostConfig> {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "linux")]
-    configure_linux_webkit_env();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(config) = should_dispatch_web_mode(&args) {
         if let Err(err) = run_web_mode(config) {
@@ -36,6 +35,9 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+
+    #[cfg(target_os = "linux")]
+    configure_linux_webkit_env();
 
     // Full Tauri v2 command wiring (get_bootstrap, pick_directories, pick_files,
     // save_file, reveal_in_folder) is implemented in task 3.6.

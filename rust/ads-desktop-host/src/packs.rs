@@ -39,7 +39,7 @@ pub fn list_workspace_packs(workspace: &Workspace, locale: Option<&str>) -> Vec<
                 .unwrap_or_default();
             let deletable = plan_state.origin == PackDiscoveryOrigin::Workspace
                 && pack.file_path.parent() == Some(workspace_packs_dir.as_path())
-                && file_name.ends_with(".adspack");
+                && has_adspack_extension(&file_name);
 
             PackInfoDto {
                 pack_id: pack.pack_id,
@@ -144,8 +144,8 @@ fn import_pack_blocking(
         }
     };
 
-    let mut trust_added = false;
-    if let Some((normalized_hex, expected_key_id)) = parsed_trust {
+    let original_trust_cfg = trust_cfg.clone();
+    let trust_to_add = if let Some((normalized_hex, expected_key_id)) = parsed_trust {
         if expected_key_id != *verified_pack.key_id() {
             return Err(HostError::InvalidInput(
                 "provided trust public key does not match pack signing key".to_owned(),
@@ -156,12 +156,10 @@ fn import_pack_blocking(
             .trusted_pubkeys
             .iter()
             .any(|existing| existing.trim().eq_ignore_ascii_case(&normalized_hex));
-        if !already_present {
-            trust_cfg.trusted_pubkeys.push(normalized_hex);
-            workspace.store().save_trust(&trust_cfg)?;
-            trust_added = true;
-        }
-    }
+        (!already_present).then_some(normalized_hex)
+    } else {
+        None
+    };
 
     let file_name = build_safe_pack_file_name(
         verified_pack.pack_id(),
@@ -172,15 +170,30 @@ fn import_pack_blocking(
     let packs_dir = workspace.paths().packs_dir();
     std::fs::create_dir_all(&packs_dir)?;
     let target_path = packs_dir.join(&file_name);
+    let (existing_backup, temp) = prepare_backup_and_temp_pack(&packs_dir, &target_path, bytes)?;
 
-    let mut temp = NamedTempFile::new_in(&packs_dir)?;
-    temp.write_all(bytes)?;
-    temp.flush()?;
-    temp.as_file().sync_all()?;
-    temp.persist(&target_path)
-        .map_err(|err| HostError::Io(err.error))?;
+    let mut trust_added = false;
+    if let Some(normalized_hex) = trust_to_add {
+        trust_cfg.trusted_pubkeys.push(normalized_hex);
+        workspace.store().save_trust(&trust_cfg)?;
+        trust_added = true;
+    }
 
-    workspace.reload_packs()?;
+    if let Err(err) = temp.persist(&target_path) {
+        if trust_added {
+            let _ = workspace.store().save_trust(&original_trust_cfg);
+        }
+        return Err(HostError::Io(err.error));
+    }
+
+    if let Err(err) = workspace.reload_packs() {
+        rollback_pack_file(&packs_dir, &target_path, existing_backup.as_deref());
+        if trust_added {
+            let _ = workspace.store().save_trust(&original_trust_cfg);
+        }
+        let _ = workspace.reload_packs();
+        return Err(HostError::from(err));
+    }
 
     let listed = list_workspace_packs(workspace, locale);
     let imported = listed
@@ -282,6 +295,54 @@ fn build_safe_pack_file_name(pack_id: &str, version: &str) -> Result<String, Hos
     Ok(file_name)
 }
 
+fn prepare_backup_and_temp_pack(
+    packs_dir: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+) -> Result<(Option<Vec<u8>>, NamedTempFile), HostError> {
+    let existing_backup = match std::fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(HostError::InvalidInput(
+                    "target pack path must be a regular file".to_owned(),
+                ));
+            }
+            Some(std::fs::read(target_path)?)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(HostError::Io(err)),
+    };
+
+    let mut temp = NamedTempFile::new_in(packs_dir)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    Ok((existing_backup, temp))
+}
+
+fn rollback_pack_file(packs_dir: &Path, target_path: &Path, backup: Option<&[u8]>) {
+    if let Some(backup_bytes) = backup {
+        if let Ok(mut restore_tmp) = NamedTempFile::new_in(packs_dir) {
+            if restore_tmp.write_all(backup_bytes).is_ok()
+                && restore_tmp.flush().is_ok()
+                && restore_tmp.as_file().sync_all().is_ok()
+                && restore_tmp.persist(target_path).is_ok()
+            {
+                return;
+            }
+        }
+        let _ = std::fs::write(target_path, backup_bytes);
+    } else {
+        let _ = std::fs::remove_file(target_path);
+    }
+}
+
+fn has_adspack_extension(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("adspack"))
+}
+
 /// Validates that `file_name` is a single safe `.adspack` filename (no path traversal, no `trust.toml`).
 pub fn validate_pack_file_name(file_name: &str) -> Result<(), HostError> {
     if file_name.is_empty()
@@ -291,7 +352,7 @@ pub fn validate_pack_file_name(file_name: &str) -> Result<(), HostError> {
         || file_name.contains("..")
         || file_name.starts_with('.')
         || file_name.eq_ignore_ascii_case("trust.toml")
-        || !file_name.ends_with(".adspack")
+        || !has_adspack_extension(file_name)
     {
         return Err(HostError::InvalidInput("invalid pack file name".to_owned()));
     }
@@ -418,6 +479,8 @@ mod tests {
         }
 
         assert!(validate_pack_file_name("ru-core-1.0.0.adspack").is_ok());
+        assert!(validate_pack_file_name("ru-core-1.0.0.ADSPACK").is_ok());
+        assert!(validate_pack_file_name("ru-core-1.0.0.AdsPack").is_ok());
     }
 
     #[tokio::test]

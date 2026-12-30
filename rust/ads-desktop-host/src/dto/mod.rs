@@ -291,7 +291,7 @@ pub struct KeyStatusDto {
     /// Active source of the loaded key, if unlocked.
     pub key_source: Option<KeySourceDto>,
     /// Optional non-fatal key provider warning.
-    pub key_warning: Option<String>,
+    pub key_warning: Option<KeyWarningDto>,
     /// Hex-encoded key identifier, if unlocked.
     pub key_id_hex: Option<String>,
 }
@@ -680,7 +680,7 @@ pub struct StartScanRequestDto {
     pub targets: Vec<String>,
     /// Optional display name for the scan.
     pub display_name: Option<String>,
-    /// Optional profile selector (`pack_id/profile_id` or profile name).
+    /// Optional profile identifier (single safe ID, e.g. `"default"` or a workspace profile name; no path separators).
     pub profile_selector: Option<String>,
     /// Whether to run in fast-scan mode.
     pub fast_scan: bool,

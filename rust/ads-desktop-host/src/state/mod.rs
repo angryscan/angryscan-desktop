@@ -76,27 +76,42 @@ impl fmt::Debug for HostState {
 impl HostState {
     /// Opens the workspace, reconciles any interrupted scans, and constructs [`HostState`].
     ///
-    /// When `config.key_provider` is `Passphrase` and `ADS_PASSPHRASE` is not set in the
-    /// environment, the workspace is opened in locked state via [`Workspace::open_locked`].
+    /// Reads `ADS_PASSPHRASE` from the environment (treating empty string `""` as absent).
+    /// When `config.key_provider` is `Passphrase` and no passphrase is provided, the
+    /// workspace is opened in locked state via [`Workspace::open_locked`].
     pub fn open(
         mode: WorkspaceMode,
         transport: TransportModeDto,
         tray_available: bool,
         focus_token: String,
     ) -> Result<Self, HostError> {
+        let env_passphrase = std::env::var("ADS_PASSPHRASE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(Zeroizing::new);
+        Self::open_with_passphrase(mode, transport, tray_available, focus_token, env_passphrase)
+    }
+
+    pub(crate) fn open_with_passphrase(
+        mode: WorkspaceMode,
+        transport: TransportModeDto,
+        tray_available: bool,
+        focus_token: String,
+        env_passphrase: Option<Zeroizing<String>>,
+    ) -> Result<Self, HostError> {
+        let env_passphrase = env_passphrase.filter(|s| !s.is_empty());
         let workspace_mode = WorkspaceModeDto::from(&mode);
         let store = WorkspaceStore::from_mode(mode.clone());
         store.init_dirs()?;
         let _reconciled = reconcile_workspace_scans(&store)?;
 
         let config = store.load_or_default_config()?;
-        let open_opts = WorkspaceOpenOptions::with_mode(mode);
+        let mut open_opts = WorkspaceOpenOptions::with_mode(mode);
 
-        let should_open_locked =
-            matches!(config.key_provider, KeyProviderSetting::Passphrase { .. })
-                && std::env::var_os("ADS_PASSPHRASE").is_none();
-
-        let workspace = if should_open_locked {
+        let workspace = if let Some(pass) = env_passphrase {
+            open_opts.passphrase = Some(pass);
+            Workspace::open(open_opts)?
+        } else if matches!(config.key_provider, KeyProviderSetting::Passphrase { .. }) {
             Workspace::open_locked(open_opts)?
         } else {
             Workspace::open(open_opts)?
@@ -126,29 +141,13 @@ impl HostState {
     /// Returns the current [`KeyStatusDto`] snapshot.
     #[must_use]
     pub fn key_status(&self) -> KeyStatusDto {
-        let config = self.workspace.config();
-        let provider = key_provider_dto_from_setting(&config.key_provider);
-        let unlocked = self.workspace.is_unlocked();
-        let key_source = self.workspace.key_source_opt().map(KeySourceDto::from);
-        let key_warning = self
-            .workspace
-            .key_warning()
-            .map(|warn| KeyWarningDto::from(warn).as_str().to_owned());
-        let key_id_hex = self.workspace.active_key_id_opt().map(hex::encode);
-
-        KeyStatusDto {
-            provider,
-            unlocked,
-            key_source,
-            key_warning,
-            key_id_hex,
-        }
+        key_status_for_workspace(&self.workspace)
     }
 
     /// Returns the current [`SystemStatusDto`] snapshot (`GET /api/v1/system/status`).
     #[must_use]
     pub fn system_status(&self) -> SystemStatusDto {
-        let packs_count = u32::try_from(self.workspace.list_packs(None).len()).unwrap_or(u32::MAX);
+        let packs_count = u32::try_from(self.workspace.packs().len()).unwrap_or(u32::MAX);
         SystemStatusDto {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             transport: self.transport,
@@ -163,36 +162,36 @@ impl HostState {
 
     /// Unlocks the workspace reveal key using `passphrase`, guarded by [`UnlockRateLimiter`].
     ///
-    /// The semaphore permit is moved inside the `spawn_blocking` closure so that even if
-    /// the caller cancels the future mid-KDF, a second Argon2id derivation cannot start
-    /// until the blocking worker finishes.
+    /// The semaphore permit, backoff accounting, and `KeyStatusChanged` publication all run
+    /// inside `spawn_blocking` before `_permit` is dropped, so cancelling the HTTP request
+    /// mid-KDF cannot bypass exponential backoff or start a concurrent Argon2id derivation.
     pub async fn unlock(&self, passphrase: Zeroizing<String>) -> Result<KeyStatusDto, HostError> {
         let permit = self.unlock_limiter.try_acquire()?;
         let workspace = Arc::clone(&self.workspace);
+        let unlock_limiter = self.unlock_limiter.clone();
+        let events = self.events.clone();
 
-        let result = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            workspace.unlock_keys(Some(&passphrase), None)
+            match workspace.unlock_keys(Some(&passphrase), None) {
+                Ok(_source) => {
+                    unlock_limiter.record_success();
+                    let status = key_status_for_workspace(&workspace);
+                    events.publish(SseEventDto::KeyStatusChanged {
+                        key_status: status.clone(),
+                    });
+                    Ok(status)
+                }
+                Err(err) => {
+                    if err.to_safe_error().code == AppErrorCode::WrongPassphrase {
+                        unlock_limiter.record_wrong_passphrase();
+                    }
+                    Err(HostError::App(err))
+                }
+            }
         })
         .await
-        .map_err(|_| HostError::Io(std::io::Error::other("unlock task failed")))?;
-
-        match result {
-            Ok(_source) => {
-                self.unlock_limiter.record_success();
-                let status = self.key_status();
-                self.events.publish(SseEventDto::KeyStatusChanged {
-                    key_status: status.clone(),
-                });
-                Ok(status)
-            }
-            Err(err) => {
-                if err.to_safe_error().code == AppErrorCode::WrongPassphrase {
-                    self.unlock_limiter.record_wrong_passphrase();
-                }
-                Err(HostError::App(err))
-            }
-        }
+        .map_err(|_| HostError::Io(std::io::Error::other("unlock task failed")))?
     }
 
     /// Locks the workspace reveal key.
@@ -225,6 +224,23 @@ impl HostState {
                 }
             }
         }
+    }
+}
+
+fn key_status_for_workspace(workspace: &Workspace) -> KeyStatusDto {
+    let config = workspace.config();
+    let provider = key_provider_dto_from_setting(&config.key_provider);
+    let unlocked = workspace.is_unlocked();
+    let key_source = workspace.key_source_opt().map(KeySourceDto::from);
+    let key_warning = workspace.key_warning().map(KeyWarningDto::from);
+    let key_id_hex = workspace.active_key_id_opt().map(hex::encode);
+
+    KeyStatusDto {
+        provider,
+        unlocked,
+        key_source,
+        key_warning,
+        key_id_hex,
     }
 }
 
@@ -359,13 +375,13 @@ mod tests {
         let locked2 = state.lock().expect("second idempotent lock");
         assert!(!locked2.unlocked);
 
-        // 5 consecutive wrong passphrases return 401 wrong_passphrase, then 6th triggers 429 RateLimited.
+        // 5 consecutive wrong passphrases return 422 wrong_passphrase, then 6th triggers 429 RateLimited.
         for attempt in 0..5 {
             let wrong_err = state
                 .unlock(Zeroizing::new(format!("wrong-passphrase-{attempt}")))
                 .await
                 .expect_err("wrong passphrase must fail");
-            assert_eq!(wrong_err.status_code(), StatusCode::UNAUTHORIZED);
+            assert_eq!(wrong_err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(wrong_err.to_api_error().code, "wrong_passphrase");
         }
 
@@ -380,6 +396,54 @@ mod tests {
             }
         ));
         assert_eq!(throttled.status_code(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn host_state_open_with_passphrase_unlocks_when_present_and_stays_locked_when_empty_or_none() {
+        let dir = tempdir().expect("temp workspace");
+        let mode = WorkspaceMode::Portable {
+            root: dir.path().to_path_buf(),
+        };
+        let store = WorkspaceStore::from_mode(mode.clone());
+        store.init_dirs().expect("init dirs");
+
+        let cfg = WorkspaceConfig {
+            key_provider: KeyProviderSetting::Passphrase { meta_path: None },
+            ..WorkspaceConfig::default()
+        };
+        store.save_config(&cfg).expect("save passphrase config");
+
+        let state_none = HostState::open_with_passphrase(
+            mode.clone(),
+            TransportModeDto::Web,
+            false,
+            generate_hex_token_256().expect("focus token"),
+            None,
+        )
+        .expect("open locked with None");
+        assert!(!state_none.workspace.is_unlocked());
+
+        let state_empty = HostState::open_with_passphrase(
+            mode.clone(),
+            TransportModeDto::Web,
+            false,
+            generate_hex_token_256().expect("focus token"),
+            Some(Zeroizing::new(String::new())),
+        )
+        .expect("open locked with empty passphrase");
+        assert!(!state_empty.workspace.is_unlocked());
+
+        let state_unlocked = HostState::open_with_passphrase(
+            mode,
+            TransportModeDto::Web,
+            false,
+            generate_hex_token_256().expect("focus token"),
+            Some(Zeroizing::new("env-passphrase-123".to_owned())),
+        )
+        .expect("open unlocked with passphrase");
+        assert!(state_unlocked.workspace.is_unlocked());
+        assert!(state_unlocked.key_status().unlocked);
+        assert!(state_unlocked.key_status().key_id_hex.is_some());
     }
 
     #[tokio::test]

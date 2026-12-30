@@ -16,9 +16,10 @@ struct BackoffState {
 
 /// Concurrency cap (1 in-flight Argon2id KDF) and soft exponential backoff after
 /// 5 consecutive `WrongPassphrase` failures (`1s -> 2s -> 4s -> 8s -> 15s`, no hard lockout).
+#[derive(Clone)]
 pub struct UnlockRateLimiter {
     semaphore: Arc<Semaphore>,
-    backoff: Mutex<BackoffState>,
+    backoff: Arc<Mutex<BackoffState>>,
 }
 
 impl fmt::Debug for UnlockRateLimiter {
@@ -43,7 +44,7 @@ impl UnlockRateLimiter {
     pub fn new() -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(1)),
-            backoff: Mutex::new(BackoffState::default()),
+            backoff: Arc::new(Mutex::new(BackoffState::default())),
         }
     }
 

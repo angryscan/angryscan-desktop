@@ -3,13 +3,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ads_app::{
-    AppError, AppErrorCode, FsDiscoveryConfig, ResumeScanOptions, ScanEvent, ScanIndexEntry,
-    ScanOverview, ScanSession, ScanSource, ScanTraySummary, ScanView, StartScanOptions, Workspace,
+    AppErrorCode, FsDiscoveryConfig, ResumeScanOptions, ScanEvent, ScanIndexEntry, ScanOverview,
+    ScanSession, ScanSource, ScanTraySummary, ScanView, StartScanOptions, Workspace,
 };
 use ads_types::ReadPlan;
 use tokio::sync::watch;
@@ -24,6 +23,9 @@ use crate::state::opened_cache::OpenedScanCache;
 
 /// Maximum character length of a sanitized object display label.
 pub const DISPLAY_LABEL_MAX_CHARS: usize = 120;
+
+/// Maximum number of active objects included in a single `ScanProgress` SSE event.
+pub const MAX_SSE_ACTIVE_OBJECTS: usize = 8;
 
 /// Timeout when acquiring the per-ULID write lock before deleting or resuming a scan.
 pub const DELETE_SCAN_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -75,6 +77,47 @@ pub fn sanitize_display_label(uri: &str) -> String {
 
     let sanitized = ads_app::sanitize_error_or_detail_text(candidate);
     sanitized.chars().take(DISPLAY_LABEL_MAX_CHARS).collect()
+}
+
+struct UlidLockCleanup {
+    cache: Arc<OpenedScanCache>,
+    ulid: String,
+}
+
+impl UlidLockCleanup {
+    fn new(cache: Arc<OpenedScanCache>, ulid: String) -> Self {
+        Self { cache, ulid }
+    }
+}
+
+impl Drop for UlidLockCleanup {
+    fn drop(&mut self) {
+        self.cache.remove_ulid_lock(&self.ulid);
+    }
+}
+
+struct GuardedUlidLock<G> {
+    guard: Option<G>,
+    cache: Arc<OpenedScanCache>,
+    ulid: String,
+}
+
+impl<G> GuardedUlidLock<G> {
+    fn new(guard: G, cache: Arc<OpenedScanCache>, ulid: String) -> Self {
+        Self {
+            guard: Some(guard),
+            cache,
+            ulid,
+        }
+    }
+}
+
+impl<G> Drop for GuardedUlidLock<G> {
+    fn drop(&mut self) {
+        // Release the owned lock guard first so Arc strong_count reaches 1 before map cleanup.
+        drop(self.guard.take());
+        self.cache.remove_ulid_lock(&self.ulid);
+    }
 }
 
 struct ActiveScanEntry {
@@ -176,10 +219,13 @@ impl ScanManager {
         }
 
         if let Some(ref selector) = req.profile_selector {
-            validate_profile_selector(selector)?;
+            validate_profile_selector(&workspace, selector)?;
         }
 
-        let target_paths: Vec<PathBuf> = req.targets.iter().map(PathBuf::from).collect();
+        let mut target_paths = Vec::with_capacity(req.targets.len());
+        for target in &req.targets {
+            target_paths.push(crate::fs_browser::validate_requested_path(target)?);
+        }
         let read_plan = if req.fast_scan {
             ReadPlan::FastScan {
                 seed: FAST_SCAN_SEED,
@@ -284,41 +330,40 @@ impl ScanManager {
             return Err(HostError::ScanAlreadyActive);
         }
 
+        let _await_cleanup = UlidLockCleanup::new(Arc::clone(&self.opened_cache), ulid.clone());
         let ulid_lock = self.opened_cache.ulid_lock(&ulid);
-        let result = async {
-            let _write_guard = tokio::time::timeout(DELETE_SCAN_LOCK_TIMEOUT, ulid_lock.write())
-                .await
-                .map_err(|_| {
-                    HostError::RetryableConflict(
-                        "scan is currently busy; retry resume shortly".to_owned(),
-                    )
-                })?;
-
-            if self.is_active(&ulid) {
-                return Err(HostError::ScanAlreadyActive);
-            }
-
-            self.opened_cache.evict(&ulid);
-
-            let ulid_for_resume = ulid.clone();
-            let session = tokio::task::spawn_blocking(move || {
-                ads_app::resume_scan(&workspace, &ulid_for_resume, ResumeScanOptions::default())
-            })
+        let write_guard = tokio::time::timeout(DELETE_SCAN_LOCK_TIMEOUT, ulid_lock.write_owned())
             .await
-            .map_err(|_| HostError::Io(std::io::Error::other("resume scan task failed")))??;
+            .map_err(|_| {
+                HostError::RetryableConflict(
+                    "scan is currently busy; retry resume shortly".to_owned(),
+                )
+            })?;
+        let guarded_write =
+            GuardedUlidLock::new(write_guard, Arc::clone(&self.opened_cache), ulid.clone());
 
-            self.register_active_session(ulid.clone(), session)?;
-
-            Ok(ScanActionResponseDto {
-                scan_ulid: ulid.clone(),
-                status: ScanStatusDto::Running,
-            })
+        if self.is_active(&ulid) {
+            return Err(HostError::ScanAlreadyActive);
         }
-        .await;
 
-        drop(ulid_lock);
-        self.opened_cache.remove_ulid_lock(&ulid);
-        result
+        self.opened_cache.evict(&ulid);
+
+        let ulid_for_resume = ulid.clone();
+        let (guarded_write, session) = tokio::task::spawn_blocking(move || {
+            let session =
+                ads_app::resume_scan(&workspace, &ulid_for_resume, ResumeScanOptions::default())?;
+            Ok::<_, HostError>((guarded_write, session))
+        })
+        .await
+        .map_err(|_| HostError::Io(std::io::Error::other("resume scan task failed")))??;
+
+        self.register_active_session(ulid.clone(), session)?;
+        drop(guarded_write);
+
+        Ok(ScanActionResponseDto {
+            scan_ulid: ulid,
+            status: ScanStatusDto::Running,
+        })
     }
 
     /// Lists all scans known to the workspace, using `live_scan()` for active scans
@@ -345,20 +390,21 @@ impl ScanManager {
                 continue;
             }
 
+            let _await_cleanup = UlidLockCleanup::new(Arc::clone(&self.opened_cache), ulid.clone());
             let ulid_lock = self.opened_cache.ulid_lock(&ulid);
             let read_guard = ulid_lock.read_owned().await;
+            let guarded_read =
+                GuardedUlidLock::new(read_guard, Arc::clone(&self.opened_cache), ulid.clone());
             let ws_for_open = Arc::clone(&workspace);
             let ulid_for_open = ulid.clone();
             let opened_res = tokio::task::spawn_blocking(move || {
+                let _guard = guarded_read;
                 ScanView::from_workspace_store(ws_for_open.store())
                     .open_scan(&ulid_for_open)
                     .map(|opened| opened.overview())
             })
             .await
             .map_err(|_| HostError::Io(std::io::Error::other("overview task failed")))?;
-
-            drop(read_guard);
-            self.opened_cache.remove_ulid_lock(&ulid);
 
             match opened_res {
                 Ok(overview) => {
@@ -394,28 +440,34 @@ impl ScanManager {
             return Ok(map_scan_overview(overview, true));
         }
 
+        let _await_cleanup = UlidLockCleanup::new(Arc::clone(&self.opened_cache), ulid.clone());
         let ulid_lock = self.opened_cache.ulid_lock(&ulid);
-        let result = async {
-            let _read_guard = ulid_lock.read_owned().await;
-            let cache = Arc::clone(&self.opened_cache);
-            let ulid_for_open = ulid.clone();
+        let read_guard = ulid_lock.read_owned().await;
+        let guarded_read =
+            GuardedUlidLock::new(read_guard, Arc::clone(&self.opened_cache), ulid.clone());
 
-            let overview =
-                tokio::task::spawn_blocking(move || -> Result<ScanOverview, HostError> {
-                    let opened = cache.get_or_open(workspace.store(), &ulid_for_open)?;
-                    Ok(opened.overview())
-                })
+        // Re-check live handle under read lock so a scan resumed concurrently is never
+        // cached as a stale read-only OpenedScan.
+        if let Some(live) = self.live_scan_handle(&ulid) {
+            drop(guarded_read);
+            let overview = tokio::task::spawn_blocking(move || live.overview())
                 .await
-                .map_err(|_| HostError::Io(std::io::Error::other("overview task failed")))??;
-
-            Ok(map_scan_overview(overview, self.is_active(&ulid)))
+                .map_err(|_| HostError::Io(std::io::Error::other("overview task failed")))?;
+            return Ok(map_scan_overview(overview, true));
         }
-        .await;
 
-        if result.is_err() {
-            self.opened_cache.remove_ulid_lock(&ulid);
-        }
-        result
+        let cache = Arc::clone(&self.opened_cache);
+        let ulid_for_open = ulid.clone();
+
+        let overview = tokio::task::spawn_blocking(move || -> Result<ScanOverview, HostError> {
+            let _guard = guarded_read;
+            let opened = cache.get_or_open(workspace.store(), &ulid_for_open)?;
+            Ok(opened.overview())
+        })
+        .await
+        .map_err(|_| HostError::Io(std::io::Error::other("overview task failed")))??;
+
+        Ok(map_scan_overview(overview, self.is_active(&ulid)))
     }
 
     /// Safely deletes a non-active scan under its per-ULID write lock, evicting any cached handle first.
@@ -428,37 +480,38 @@ impl ScanManager {
             return Err(HostError::ScanAlreadyActive);
         }
 
+        let _await_cleanup = UlidLockCleanup::new(Arc::clone(&self.opened_cache), ulid.clone());
         let ulid_lock = self.opened_cache.ulid_lock(&ulid);
-        let result = async {
-            let _write_guard = tokio::time::timeout(DELETE_SCAN_LOCK_TIMEOUT, ulid_lock.write())
-                .await
-                .map_err(|_| {
-                    HostError::RetryableConflict(
-                        "scan is currently being read; retry deletion shortly".to_owned(),
-                    )
-                })?;
-
-            // Re-check active state after acquiring the write lock.
-            if self.is_active(&ulid) {
-                return Err(HostError::ScanAlreadyActive);
-            }
-
-            self.opened_cache.evict(&ulid);
-
-            let ulid_for_delete = ulid.clone();
-            tokio::task::spawn_blocking(move || {
-                ScanView::from_workspace_store(workspace.store()).delete_scan(&ulid_for_delete)
-            })
+        let write_guard = tokio::time::timeout(DELETE_SCAN_LOCK_TIMEOUT, ulid_lock.write_owned())
             .await
-            .map_err(|_| HostError::Io(std::io::Error::other("delete scan task failed")))??;
+            .map_err(|_| {
+                HostError::RetryableConflict(
+                    "scan is currently being read; retry deletion shortly".to_owned(),
+                )
+            })?;
+        let guarded_write =
+            GuardedUlidLock::new(write_guard, Arc::clone(&self.opened_cache), ulid.clone());
 
-            Ok(())
+        // Re-check active state after acquiring the write lock.
+        if self.is_active(&ulid) {
+            return Err(HostError::ScanAlreadyActive);
         }
-        .await;
 
-        drop(ulid_lock);
-        self.opened_cache.remove_ulid_lock(&ulid);
-        result
+        self.opened_cache.evict(&ulid);
+
+        let ulid_for_delete = ulid.clone();
+        let deleted = tokio::task::spawn_blocking(move || {
+            let _guard = guarded_write;
+            ScanView::from_workspace_store(workspace.store()).delete_scan(&ulid_for_delete)
+        })
+        .await
+        .map_err(|_| HostError::Io(std::io::Error::other("delete scan task failed")))??;
+
+        if !deleted {
+            return Err(HostError::NotFound("scan not found".to_owned()));
+        }
+
+        Ok(())
     }
 
     /// Requests pause on all currently active scans and waits up to `timeout` for them to settle.
@@ -557,6 +610,7 @@ impl ScanManager {
         });
 
         let active_scans = Arc::clone(&self.active_scans);
+        let opened_cache = Arc::clone(&self.opened_cache);
         let events = self.events.clone();
         let on_terminal = self.on_terminal_summary.clone();
         let thread_prefix: String = ulid.chars().take(8).collect();
@@ -572,6 +626,7 @@ impl ScanManager {
                     &session_slot_for_thread,
                     &latest_tray_summary,
                     active_scans,
+                    opened_cache,
                     done_tx,
                     &events,
                     on_terminal,
@@ -610,6 +665,7 @@ fn run_scan_watcher(
     session_slot: &Mutex<Option<ScanSession>>,
     latest_tray_summary: &Mutex<ScanTraySummary>,
     active_scans: Arc<Mutex<HashMap<String, ActiveScanEntry>>>,
+    opened_cache: Arc<OpenedScanCache>,
     done_tx: watch::Sender<bool>,
     events: &EventHub,
     on_terminal: Option<TerminalSummaryCallback>,
@@ -617,11 +673,13 @@ fn run_scan_watcher(
     struct ActiveScanCleanupGuard {
         ulid: String,
         active_scans: Arc<Mutex<HashMap<String, ActiveScanEntry>>>,
+        opened_cache: Arc<OpenedScanCache>,
         done_tx: watch::Sender<bool>,
     }
 
     impl Drop for ActiveScanCleanupGuard {
         fn drop(&mut self) {
+            self.opened_cache.evict(&self.ulid);
             self.active_scans
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -633,6 +691,7 @@ fn run_scan_watcher(
     let cleanup = ActiveScanCleanupGuard {
         ulid: ulid.clone(),
         active_scans,
+        opened_cache,
         done_tx,
     };
 
@@ -702,13 +761,24 @@ fn run_scan_watcher(
     }
 }
 
-fn validate_profile_selector(selector: &str) -> Result<(), HostError> {
-    if let Some((pack_id, profile_id)) = selector.split_once('/') {
-        ads_config::validate_safe_id(pack_id)?;
-        ads_config::validate_safe_id(profile_id)?;
-    } else {
-        ads_config::validate_safe_id(selector)?;
+fn validate_profile_selector(workspace: &Workspace, selector: &str) -> Result<(), HostError> {
+    if selector.contains('/') || selector.contains('\\') {
+        return Err(HostError::InvalidInput(
+            "profile selector must not contain path separators".to_owned(),
+        ));
     }
+    ads_config::validate_safe_id(selector)?;
+
+    if selector != "default" {
+        let profile_path = workspace
+            .paths()
+            .profiles_dir()
+            .join(format!("{selector}.toml"));
+        if !profile_path.is_file() {
+            return Err(HostError::NotFound("profile not found".to_owned()));
+        }
+    }
+
     Ok(())
 }
 
@@ -768,6 +838,7 @@ fn map_scan_event_to_sse(
                 active_objects: snapshot
                     .active_objects
                     .into_iter()
+                    .take(MAX_SSE_ACTIVE_OBJECTS)
                     .map(|obj| ActiveObjectProgressDto {
                         display_label: sanitize_display_label(&obj.uri),
                         bytes_read: obj.scanned_bytes,
@@ -858,5 +929,150 @@ fn map_scan_overview(overview: ScanOverview, active: bool) -> ScanOverviewDto {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_app_error_is_used(_: &AppError) {}
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use ads_app::{
+        ScanEvent, ScanLifecycleState, ScanProgressSnapshot, ScanTraySummary, Workspace,
+        WorkspaceOpenOptions,
+    };
+    use ads_config::WorkspaceMode;
+    use http::StatusCode;
+    use tempfile::tempdir;
+
+    use super::{
+        MAX_SSE_ACTIVE_OBJECTS, ScanManager, map_scan_event_to_sse, validate_profile_selector,
+    };
+    use crate::HostError;
+    use crate::dto::{SseEventDto, StartScanRequestDto};
+    use crate::state::event_hub::EventHub;
+
+    fn open_test_workspace() -> (tempfile::TempDir, Arc<Workspace>) {
+        let dir = tempdir().expect("temp workspace");
+        let ws = Workspace::open(WorkspaceOpenOptions::with_mode(WorkspaceMode::Portable {
+            root: dir.path().to_path_buf(),
+        }))
+        .expect("open workspace");
+        (dir, Arc::new(ws))
+    }
+
+    #[test]
+    fn validate_profile_selector_rejects_slashes_and_traversal_and_missing_profiles() {
+        let (_dir, workspace) = open_test_workspace();
+
+        for bad in ["a/b", "../etc", r"a\b", "", "."] {
+            let err = validate_profile_selector(&workspace, bad)
+                .expect_err("expected invalid profile selector");
+            assert!(
+                matches!(err, HostError::InvalidInput(_) | HostError::Config(_)),
+                "unexpected error for {bad:?}: {err:?}"
+            );
+            assert_eq!(err.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        // Built-in "default" profile is permitted without an explicit default.toml file.
+        assert!(validate_profile_selector(&workspace, "default").is_ok());
+
+        // Unknown profile ID (even if valid safe ID) is rejected as NotFound to prevent CWD fallback.
+        let missing = validate_profile_selector(&workspace, "nonexistent_profile")
+            .expect_err("missing profile must fail");
+        assert!(matches!(missing, HostError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn start_local_scan_rejects_unc_and_relative_target_paths() {
+        let (_dir, workspace) = open_test_workspace();
+        let manager = ScanManager::new(EventHub::new());
+
+        for bad_target in [
+            r"\\server\share",
+            "relative/path",
+            "./local",
+            "//host/share",
+        ] {
+            let err = manager
+                .start_local_scan(
+                    Arc::clone(&workspace),
+                    StartScanRequestDto {
+                        targets: vec![bad_target.to_owned()],
+                        display_name: None,
+                        profile_selector: None,
+                        fast_scan: true,
+                    },
+                )
+                .await
+                .expect_err("invalid target must be rejected");
+            assert!(
+                matches!(err, HostError::InvalidInput(_)),
+                "expected InvalidInput for {bad_target:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_scan_returns_not_found_for_nonexistent_ulid() {
+        let (_dir, workspace) = open_test_workspace();
+        let manager = ScanManager::new(EventHub::new());
+
+        let err = manager
+            .delete_scan(
+                Arc::clone(&workspace),
+                "01NONEXISTENT0000000000000".to_owned(),
+            )
+            .await
+            .expect_err("deleting nonexistent scan must return NotFound");
+        assert!(matches!(err, HostError::NotFound(_)));
+        assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(manager.opened_cache().lock_count(), 0);
+    }
+
+    #[test]
+    fn map_scan_event_to_sse_caps_active_objects_to_max_limit() {
+        let mut snapshot = ScanProgressSnapshot::default();
+        let raw_items: Vec<serde_json::Value> = (0..(MAX_SSE_ACTIVE_OBJECTS + 5))
+            .map(|idx| {
+                serde_json::json!({
+                    "object_id": u64::try_from(idx).expect("fits u64"),
+                    "uri": format!("/var/data/file_{idx}.txt"),
+                    "scanned_bytes": 100u64,
+                    "total_bytes": 200u64,
+                    "preliminary_hits": 0u64,
+                })
+            })
+            .collect();
+        snapshot.active_objects =
+            serde_json::from_value(serde_json::Value::Array(raw_items)).expect("active objects");
+
+        let summary = ScanTraySummary::from_snapshot(
+            Some("01TEST00000000000000000000".to_owned()),
+            ScanLifecycleState::Running,
+            &snapshot,
+            0,
+            0,
+            0,
+        );
+
+        let sse = map_scan_event_to_sse(
+            "01TEST00000000000000000000",
+            ScanEvent::ProgressTick {
+                snapshot,
+                bytes_per_sec: 1024.0,
+                files_per_sec: 1.0,
+                eta_secs: Some(2.0),
+            },
+            Instant::now(),
+            &summary,
+        )
+        .expect("progress SSE event");
+
+        match sse {
+            SseEventDto::ScanProgress { active_objects, .. } => {
+                assert_eq!(active_objects.len(), MAX_SSE_ACTIVE_OBJECTS);
+                assert_eq!(active_objects[0].display_label, "file_0.txt");
+            }
+            other => panic!("expected ScanProgress, got {other:?}"),
+        }
+    }
+}

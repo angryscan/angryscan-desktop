@@ -272,10 +272,9 @@ fn custom_error(
 }
 
 fn app_error_to_http_parts(app_err: &ads_app::AppError) -> (StatusCode, ApiErrorDto) {
-    let safe = app_err.to_safe_error();
+    let mut safe = app_err.to_safe_error();
     let status = match safe.code {
         ads_app::AppErrorCode::PassphraseRequired => StatusCode::LOCKED,
-        ads_app::AppErrorCode::WrongPassphrase => StatusCode::UNAUTHORIZED,
         ads_app::AppErrorCode::ScanAlreadyActive | ads_app::AppErrorCode::MaskOutputCollision => {
             StatusCode::CONFLICT
         }
@@ -284,18 +283,31 @@ fn app_error_to_http_parts(app_err: &ads_app::AppError) -> (StatusCode, ApiError
         | ads_app::AppErrorCode::ConnectionNotFound
         | ads_app::AppErrorCode::PluginNotFound
         | ads_app::AppErrorCode::SecretNotFound => StatusCode::NOT_FOUND,
-        ads_app::AppErrorCode::InvalidInput
+        ads_app::AppErrorCode::WrongPassphrase
+        | ads_app::AppErrorCode::InvalidInput
         | ads_app::AppErrorCode::InvalidFileUri
         | ads_app::AppErrorCode::PlaintextSecretRejected
         | ads_app::AppErrorCode::MaskPathTraversal => StatusCode::UNPROCESSABLE_ENTITY,
-        ads_app::AppErrorCode::Io => match app_err {
-            ads_app::AppError::Io(io_err) => io_error_status(io_err),
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        },
-        ads_app::AppErrorCode::Config => match app_err {
-            ads_app::AppError::Config(cfg_err) => config_error_status(cfg_err),
-            _ => StatusCode::UNPROCESSABLE_ENTITY,
-        },
+        ads_app::AppErrorCode::Io => {
+            if let ads_app::AppError::Io(io_err) = app_err {
+                let (status, io_dto) = io_error_to_http_parts(io_err);
+                safe.message = io_dto.message;
+                status
+            } else {
+                "Filesystem or I/O operation failed".clone_into(&mut safe.message);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+        ads_app::AppErrorCode::Config => {
+            if let ads_app::AppError::Config(cfg_err) = app_err {
+                let (status, cfg_dto) = config_error_to_http_parts(cfg_err);
+                safe.message = cfg_dto.message;
+                status
+            } else {
+                "Invalid configuration".clone_into(&mut safe.message);
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, ApiErrorDto::from_safe_error(safe))
@@ -322,27 +334,41 @@ fn config_error_status(cfg_err: &ads_config::ConfigError) -> StatusCode {
 }
 
 fn config_error_to_http_parts(cfg_err: &ads_config::ConfigError) -> (StatusCode, ApiErrorDto) {
-    match cfg_err {
-        ads_config::ConfigError::Io { source, .. } => io_error_to_http_parts(source),
-        ads_config::ConfigError::MissingPassphrase => (
-            StatusCode::LOCKED,
-            ApiErrorDto::locked("Workspace passphrase is required"),
-        ),
-        ads_config::ConfigError::RuleGroupInUse { .. } => (
-            StatusCode::CONFLICT,
-            ApiErrorDto::conflict(ads_app::sanitize_error_or_detail_text(&cfg_err.to_string())),
-        ),
-        ads_config::ConfigError::TomlSerialize { .. }
-        | ads_config::ConfigError::JsonSerialize { .. }
-        | ads_config::ConfigError::MissingHomeDir { .. } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ApiErrorDto::internal(ads_app::sanitize_error_or_detail_text(&cfg_err.to_string())),
-        ),
-        _ => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ApiErrorDto::validation(ads_app::sanitize_error_or_detail_text(&cfg_err.to_string())),
-        ),
+    if let ads_config::ConfigError::Io { source, .. } = cfg_err {
+        return io_error_to_http_parts(source);
     }
+
+    let status = config_error_status(cfg_err);
+    let message = match cfg_err {
+        ads_config::ConfigError::Io { .. } => unreachable!("handled above"),
+        ads_config::ConfigError::MissingPassphrase => "Workspace passphrase is required",
+        ads_config::ConfigError::RuleGroupInUse { .. } => "Rule group is currently in use",
+        ads_config::ConfigError::TomlSerialize { .. }
+        | ads_config::ConfigError::JsonSerialize { .. } => "Failed to serialize configuration",
+        ads_config::ConfigError::MissingHomeDir { .. } => "Unable to determine user home directory",
+        ads_config::ConfigError::TomlParse { .. } | ads_config::ConfigError::JsonParse { .. } => {
+            "Failed to parse configuration file"
+        }
+        ads_config::ConfigError::UnsupportedSchemaVersion { .. } => {
+            "Unsupported configuration schema version"
+        }
+        ads_config::ConfigError::InvalidId { .. } => "Invalid identifier",
+        ads_config::ConfigError::InvalidConfig { .. } => "Invalid configuration",
+        ads_config::ConfigError::PlaintextSecretRejected { .. } => {
+            "Plaintext secrets are not permitted in configuration"
+        }
+        ads_config::ConfigError::InvalidSecretRef { .. } => "Invalid secret reference",
+        ads_config::ConfigError::Pack { .. } => "Invalid pack configuration",
+        ads_config::ConfigError::InvalidPattern { .. } => "Invalid pattern in configuration",
+    };
+
+    let dto = match status {
+        StatusCode::LOCKED => ApiErrorDto::locked(message),
+        StatusCode::CONFLICT => ApiErrorDto::conflict(message),
+        StatusCode::UNPROCESSABLE_ENTITY => ApiErrorDto::validation(message),
+        _ => ApiErrorDto::internal(message),
+    };
+    (status, dto)
 }
 
 fn io_error_status(io_err: &std::io::Error) -> StatusCode {
@@ -448,5 +474,36 @@ mod tests {
 
         let locked_cfg = HostError::Config(ads_config::ConfigError::MissingPassphrase);
         assert_eq!(locked_cfg.status_code(), StatusCode::LOCKED);
+
+        // Raw filesystem paths must never leak in Config / App(Config | Io) error messages.
+        let secret_path = std::path::PathBuf::from("/home/alice/private/workspace/config.toml");
+        let cfg_with_path = HostError::Config(ads_config::ConfigError::InvalidConfig {
+            reason: format!("failed reading {}", secret_path.display()),
+        });
+        let (status, dto) = cfg_with_path.to_http_response_parts();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!dto.message.contains("/home/alice"));
+
+        let app_cfg_with_path =
+            HostError::App(ads_app::AppError::Config(ads_config::ConfigError::Io {
+                path: Some(secret_path.clone()),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("missing {}", secret_path.display()),
+                ),
+            }));
+        let (status, dto) = app_cfg_with_path.to_http_response_parts();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(dto.code, "config");
+        assert!(!dto.message.contains("/home/alice"));
+
+        let app_io_with_path = HostError::App(ads_app::AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("cannot open {}", secret_path.display()),
+        )));
+        let (status, dto) = app_io_with_path.to_http_response_parts();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(dto.code, "io");
+        assert!(!dto.message.contains("/home/alice"));
     }
 }

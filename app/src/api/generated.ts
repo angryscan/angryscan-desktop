@@ -82,7 +82,7 @@ key_source: KeySourceDto | null,
 /**
  * Optional non-fatal key provider warning.
  */
-key_warning: string | null, 
+key_warning: KeyWarningDto | null, 
 /**
  * Hex-encoded key identifier, if unlocked.
  */
@@ -398,7 +398,7 @@ targets: Array<string>,
  */
 display_name: string | null, 
 /**
- * Optional profile selector (`pack_id/profile_id` or profile name).
+ * Optional profile identifier (single safe ID, e.g. `"default"` or a workspace profile name; no path separators).
  */
 profile_selector: string | null, 
 /**
