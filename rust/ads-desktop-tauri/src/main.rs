@@ -325,6 +325,52 @@ fn setup_tray_and_notifications(handle: &tauri::AppHandle, shutdown: &ShutdownCo
     wire_terminal_summary_notifications(&shutdown.host_state, &tray);
 }
 
+fn acquire_primary_or_focus(data_dir: &Path) -> Result<Option<PrimaryInstanceGuard>, String> {
+    match SingleInstanceLock::try_acquire(data_dir).map_err(|e| e.to_string())? {
+        InstanceAcquireResult::Secondary { data_dir } => {
+            let record =
+                read_focus_record_with_retry(&data_dir, FOCUS_READ_RETRIES, FOCUS_READ_RETRY_DELAY)
+                    .map_err(|err| err.to_string())?;
+            if !send_focus_request(&record).map_err(|err| err.to_string())? {
+                return Err("focus request was rejected".to_owned());
+            }
+            Ok(None)
+        }
+        InstanceAcquireResult::Primary(guard) => Ok(Some(guard)),
+    }
+}
+
+fn handle_main_window_event(window: &tauri::Window, event: &WindowEvent) {
+    if window.label() != "main" {
+        return;
+    }
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let state = window.state::<TauriAppState>();
+            let close_to_tray = state
+                .shutdown
+                .host_state
+                .prefs
+                .load_or_default()
+                .is_ok_and(|p| p.close_to_tray);
+            api.prevent_close();
+            if should_close_to_tray(close_to_tray, state.shutdown.host_state.tray_available()) {
+                let _ = window.hide();
+            } else {
+                initiate_graceful_shutdown(window.app_handle().clone(), state.shutdown.clone());
+            }
+        }
+        WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+            let dropped: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let _ = window.emit("ads://file-drop", dropped);
+        }
+        _ => {}
+    }
+}
+
 fn run_gui_mode(cli: CliArgs) -> Result<(), String> {
     let mode = resolve_workspace_mode_from_env(&WorkspaceResolveArgs {
         workspace: cli.workspace,
@@ -333,17 +379,8 @@ fn run_gui_mode(cli: CliArgs) -> Result<(), String> {
     .map_err(|err| err.to_string())?;
 
     let data_dir = workspace_data_dir(&mode);
-    let guard = match SingleInstanceLock::try_acquire(&data_dir).map_err(|e| e.to_string())? {
-        InstanceAcquireResult::Secondary { data_dir } => {
-            let record =
-                read_focus_record_with_retry(&data_dir, FOCUS_READ_RETRIES, FOCUS_READ_RETRY_DELAY)
-                    .map_err(|err| err.to_string())?;
-            if !send_focus_request(&record).map_err(|err| err.to_string())? {
-                return Err("focus request was rejected".to_owned());
-            }
-            return Ok(());
-        }
-        InstanceAcquireResult::Primary(guard) => guard,
+    let Some(guard) = acquire_primary_or_focus(&data_dir)? else {
+        return Ok(());
     };
 
     let focus_token = generate_hex_token_256().map_err(|err| err.to_string())?;
@@ -426,42 +463,7 @@ fn run_gui_mode(cli: CliArgs) -> Result<(), String> {
             setup_tray_and_notifications(&handle, &setup_shutdown);
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() != "main" {
-                return;
-            }
-            match event {
-                WindowEvent::CloseRequested { api, .. } => {
-                    let state = window.state::<TauriAppState>();
-                    let close_to_tray = state
-                        .shutdown
-                        .host_state
-                        .prefs
-                        .load_or_default()
-                        .is_ok_and(|p| p.close_to_tray);
-                    api.prevent_close();
-                    if should_close_to_tray(
-                        close_to_tray,
-                        state.shutdown.host_state.tray_available(),
-                    ) {
-                        let _ = window.hide();
-                    } else {
-                        initiate_graceful_shutdown(
-                            window.app_handle().clone(),
-                            state.shutdown.clone(),
-                        );
-                    }
-                }
-                WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                    let dropped: Vec<String> = paths
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect();
-                    let _ = window.emit("ads://file-drop", dropped);
-                }
-                _ => {}
-            }
-        })
+        .on_window_event(handle_main_window_event)
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
             pick_directories,
