@@ -550,9 +550,8 @@ mod tests {
 
     use super::{
         FOCUS_DEBOUNCE_DURATION, FOCUS_FILE_NAME, FocusGate, FocusGateOutcome, FocusRecord,
-        InstanceAcquireResult, LOCK_FILE_NAME, MAX_FOCUS_FILE_BYTES, SingleInstanceLock,
-        generate_hex_token_256, is_valid_hex_token_256, read_focus_record_with_retry,
-        send_focus_request,
+        InstanceAcquireResult, MAX_FOCUS_FILE_BYTES, SingleInstanceLock, generate_hex_token_256,
+        is_valid_hex_token_256, read_focus_record_with_retry, send_focus_request,
     };
     use crate::HostError;
 
@@ -633,6 +632,8 @@ mod tests {
     #[test]
     fn nofollow_rejects_symlinks_for_lock_and_focus_files() {
         use std::os::unix::fs::symlink;
+
+        use super::LOCK_FILE_NAME;
 
         let dir = tempdir().expect("temp dir");
         let target = dir.path().join("target.txt");

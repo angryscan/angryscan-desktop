@@ -459,39 +459,41 @@ impl TrayController {
     /// main-thread event loop and [`Self::start_sync_with_dispatcher`]. Without one (e.g.,
     /// standalone headless `angryscan-web`), returns a disabled controller (`tray_available = false`).
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    #[allow(clippy::unused_async)]
-    pub async fn start(locale: LocaleDto, _callbacks: TrayCallbacks) -> Self {
-        Self::disabled(locale)
+    pub fn start(
+        locale: LocaleDto,
+        _callbacks: TrayCallbacks,
+    ) -> impl std::future::Future<Output = Self> {
+        std::future::ready(Self::disabled(locale))
     }
 
     /// See [`Self::start`]: returns a disabled controller (`tray_available = false`) when no
     /// native main-thread event loop dispatcher is provided.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    #[allow(clippy::unused_async)]
-    pub async fn start_with_availability_flag(
+    pub fn start_with_availability_flag(
         locale: LocaleDto,
         _callbacks: TrayCallbacks,
         tray_available: Arc<AtomicBool>,
-    ) -> Self {
-        Self::disabled_with_flag(locale, tray_available)
+    ) -> impl std::future::Future<Output = Self> {
+        std::future::ready(Self::disabled_with_flag(locale, tray_available))
     }
 
     /// Fallback for unsupported targets.
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    #[allow(clippy::unused_async)]
-    pub async fn start(locale: LocaleDto, _callbacks: TrayCallbacks) -> Self {
-        Self::disabled(locale)
+    pub fn start(
+        locale: LocaleDto,
+        _callbacks: TrayCallbacks,
+    ) -> impl std::future::Future<Output = Self> {
+        std::future::ready(Self::disabled(locale))
     }
 
     /// Fallback for unsupported targets with a shared availability flag.
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    #[allow(clippy::unused_async)]
-    pub async fn start_with_availability_flag(
+    pub fn start_with_availability_flag(
         locale: LocaleDto,
         _callbacks: TrayCallbacks,
         tray_available: Arc<AtomicBool>,
-    ) -> Self {
-        Self::disabled_with_flag(locale, tray_available)
+    ) -> impl std::future::Future<Output = Self> {
+        std::future::ready(Self::disabled_with_flag(locale, tray_available))
     }
 
     /// Returns whether the native system tray icon is currently active.
