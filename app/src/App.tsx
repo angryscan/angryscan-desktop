@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiClient, defaultIsTauri } from "./api/client";
+import { createDialogAdapter, type DialogAdapter } from "./api/dialogs";
 import type {
   DesktopPrefsDto,
   SseEventDto,
@@ -12,17 +13,19 @@ import {
   type SseConnection,
   type SseConnectionStatus,
 } from "./api/sse";
+import { PacksView } from "./components/PacksView";
+import { ScansView, type ScanProgressEvent } from "./components/ScansView";
 import { SettingsView } from "./components/SettingsView";
 import { Shell, type NavSection } from "./components/Shell";
 import { UnlockModal } from "./components/UnlockModal";
 import { I18nProvider } from "./i18n/I18nProvider";
-import { useI18n } from "./i18n";
 
 export interface AppProps {
   initialStatus?: SystemStatusDto | null;
   initialPrefs?: DesktopPrefsDto;
   initialNav?: NavSection;
   apiClient?: ApiClient;
+  dialogAdapter?: DialogAdapter;
   autoConnect?: boolean;
 }
 
@@ -37,32 +40,19 @@ const DEFAULT_PREFS: DesktopPrefsDto = {
   hide_values_on_blur: true,
 };
 
-function PlaceholderSection({ section }: { section: "scans" | "packs" }) {
-  const { t } = useI18n();
-  const title = section === "scans" ? t.scans.title : t.packs.title;
-  const description =
-    section === "scans"
-      ? t.scans.placeholderDescription
-      : t.packs.placeholderDescription;
-
-  return (
-    <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
-      <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
-        {title}
-      </h1>
-      <p className="mt-2 text-sm text-[var(--text-secondary)]">{description}</p>
-    </section>
-  );
-}
-
 export function App({
   initialStatus = null,
   initialPrefs = DEFAULT_PREFS,
   initialNav = "scans",
   apiClient,
+  dialogAdapter,
   autoConnect,
 }: AppProps) {
   const client = useMemo(() => apiClient ?? new ApiClient(), [apiClient]);
+  const dialogs = useMemo(
+    () => dialogAdapter ?? createDialogAdapter(),
+    [dialogAdapter],
+  );
   const shouldConnect = autoConnect ?? initialStatus === null;
 
   const [status, setStatus] = useState<SystemStatusDto | null>(initialStatus);
@@ -72,14 +62,25 @@ export function App({
   const [sessionExpired, setSessionExpired] = useState(false);
   const [unlockModalOpen, setUnlockModalOpen] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const [clientReady, setClientReady] = useState(false);
+  const [packsRevision, setPacksRevision] = useState(0);
+  const [scansRevision, setScansRevision] = useState(0);
+  const [liveProgressByUlid, setLiveProgressByUlid] = useState<
+    Record<string, ScanProgressEvent>
+  >({});
 
   const sseHandleRef = useRef<SseConnection | null>(null);
   const sessionExpiredRef = useRef(false);
+  const statusRef = useRef<SystemStatusDto | null>(initialStatus);
   const prefsLoadedRef = useRef(initialStatus !== null);
   const prefsRef = useRef<DesktopPrefsDto>(initialPrefs);
+  const lastSavedPrefsRef = useRef<DesktopPrefsDto>(initialPrefs);
   const prefsRequestIdRef = useRef(0);
   const pendingPrefsSavesRef = useRef(0);
+  const prefsSaveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const reconnectRefreshPromiseRef = useRef<Promise<void> | null>(null);
 
+  statusRef.current = status;
   prefsRef.current = prefs;
 
   const transport: TransportModeDto =
@@ -101,23 +102,43 @@ export function App({
   const refreshStatus = useCallback(async () => {
     try {
       const nextStatus = await client.getSystemStatus();
+      statusRef.current = nextStatus;
       setStatus(nextStatus);
     } catch {
       // Handled by client callbacks (401/423) or SSE reconnect banner.
     }
   }, [client]);
 
-  const refreshOnReconnect = useCallback(async () => {
-    await refreshStatus();
-    if (!prefsLoadedRef.current) {
-      try {
-        const loadedPrefs = await client.getDesktopPrefs();
-        prefsLoadedRef.current = true;
-        setPrefs(loadedPrefs);
-      } catch {
-        // Keep current prefs if reload fails.
-      }
+  const refreshOnReconnect = useCallback(() => {
+    if (reconnectRefreshPromiseRef.current) {
+      return reconnectRefreshPromiseRef.current;
     }
+
+    const task = (async () => {
+      await refreshStatus();
+      if (!prefsLoadedRef.current && pendingPrefsSavesRef.current === 0) {
+        const reqIdAtStart = prefsRequestIdRef.current;
+        try {
+          const loadedPrefs = await client.getDesktopPrefs();
+          prefsLoadedRef.current = true;
+          if (
+            prefsRequestIdRef.current === reqIdAtStart &&
+            pendingPrefsSavesRef.current === 0
+          ) {
+            lastSavedPrefsRef.current = loadedPrefs;
+            prefsRef.current = loadedPrefs;
+            setPrefs(loadedPrefs);
+          }
+        } catch {
+          // Keep current prefs if reload fails.
+        }
+      }
+    })().finally(() => {
+      reconnectRefreshPromiseRef.current = null;
+    });
+
+    reconnectRefreshPromiseRef.current = task;
+    return task;
   }, [client, refreshStatus]);
 
   useEffect(() => {
@@ -149,7 +170,22 @@ export function App({
         setStatus((prev) =>
           prev ? { ...prev, packs_count: event.packs_count } : prev,
         );
+        setPacksRevision((n) => n + 1);
+      } else if (event.type === "scan_progress") {
+        setLiveProgressByUlid((prev) => ({
+          ...prev,
+          [event.scan_ulid]: event,
+        }));
       } else if (event.type === "scan_state_changed") {
+        if (event.status !== "running") {
+          setLiveProgressByUlid((prev) => {
+            if (!(event.scan_ulid in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[event.scan_ulid];
+            return copy;
+          });
+        }
+        setScansRevision((n) => n + 1);
         void refreshStatus();
       }
     };
@@ -164,18 +200,29 @@ export function App({
         return;
       }
       if (cancelled || sessionExpiredRef.current) return;
+      setClientReady(true);
 
-      try {
-        const [loadedStatus, loadedPrefs] = await Promise.all([
-          client.getSystemStatus(),
-          client.getDesktopPrefs(),
-        ]);
-        if (cancelled || sessionExpiredRef.current) return;
+      const prefsReqIdAtStart = prefsRequestIdRef.current;
+      const [statusResult, prefsResult] = await Promise.allSettled([
+        client.getSystemStatus(),
+        client.getDesktopPrefs(),
+      ]);
+      if (cancelled || sessionExpiredRef.current) return;
+
+      if (statusResult.status === "fulfilled") {
+        statusRef.current = statusResult.value;
+        setStatus(statusResult.value);
+      }
+      if (prefsResult.status === "fulfilled") {
         prefsLoadedRef.current = true;
-        setStatus(loadedStatus);
-        setPrefs(loadedPrefs);
-      } catch {
-        // Continue to SSE so reconnect can recover status/prefs once host responds.
+        if (
+          prefsRequestIdRef.current === prefsReqIdAtStart &&
+          pendingPrefsSavesRef.current === 0
+        ) {
+          lastSavedPrefsRef.current = prefsResult.value;
+          prefsRef.current = prefsResult.value;
+          setPrefs(prefsResult.value);
+        }
       }
 
       if (cancelled || sessionExpiredRef.current) return;
@@ -183,10 +230,21 @@ export function App({
       sseHandleRef.current = connectEvents(client, {
         onEvent: handleSseEvent,
         onStatusChange: (next) => {
-          if (!cancelled) setSseStatus(next);
+          if (cancelled) return;
+          setSseStatus(next);
+          if (
+            next === "connected" &&
+            (statusRef.current === null || !prefsLoadedRef.current)
+          ) {
+            void refreshOnReconnect();
+          }
         },
         onReconnected: () => {
-          if (!cancelled) void refreshOnReconnect();
+          if (cancelled) return;
+          setLiveProgressByUlid({});
+          void refreshOnReconnect();
+          setPacksRevision((n) => n + 1);
+          setScansRevision((n) => n + 1);
         },
         onSessionExpired: () => {
           if (!cancelled) handleSessionExpired();
@@ -206,34 +264,44 @@ export function App({
   const handleUpdatePrefs = useCallback(
     async (next: UpdateDesktopPrefsRequest) => {
       const requestId = ++prefsRequestIdRef.current;
-      const previous = prefsRef.current;
-      const optimistic: DesktopPrefsDto = { ...previous, ...next };
+      const optimistic: DesktopPrefsDto = { ...prefsRef.current, ...next };
       prefsRef.current = optimistic;
       setPrefs(optimistic);
 
       pendingPrefsSavesRef.current += 1;
       setSavingPrefs(true);
-      try {
-        const saved = await client.updateDesktopPrefs(next);
-        if (prefsRequestIdRef.current === requestId) {
-          prefsRef.current = saved;
-          setPrefs(saved);
+
+      const runSave = async () => {
+        try {
+          const saved = await client.updateDesktopPrefs(next);
+          prefsLoadedRef.current = true;
+          lastSavedPrefsRef.current = saved;
+          if (prefsRequestIdRef.current === requestId) {
+            prefsRef.current = saved;
+            setPrefs(saved);
+          }
+        } catch (err) {
+          if (prefsRequestIdRef.current === requestId) {
+            prefsRef.current = lastSavedPrefsRef.current;
+            setPrefs(lastSavedPrefsRef.current);
+          }
+          throw err;
+        } finally {
+          pendingPrefsSavesRef.current = Math.max(
+            0,
+            pendingPrefsSavesRef.current - 1,
+          );
+          if (pendingPrefsSavesRef.current === 0) {
+            setSavingPrefs(false);
+          }
         }
-      } catch (err) {
-        if (prefsRequestIdRef.current === requestId) {
-          prefsRef.current = previous;
-          setPrefs(previous);
-        }
-        throw err;
-      } finally {
-        pendingPrefsSavesRef.current = Math.max(
-          0,
-          pendingPrefsSavesRef.current - 1,
-        );
-        if (pendingPrefsSavesRef.current === 0) {
-          setSavingPrefs(false);
-        }
-      }
+      };
+
+      const chained = prefsSaveChainRef.current.then(runSave, runSave);
+      prefsSaveChainRef.current = chained.catch(() => {
+        // Keep the serialization chain alive even if one PUT fails.
+      });
+      return chained;
     },
     [client],
   );
@@ -271,6 +339,18 @@ export function App({
     );
   }, [client]);
 
+  const primaryActiveScanProgress = useMemo<ScanProgressEvent | null>(() => {
+    const activeUlids = status?.active_scan_ulids ?? [];
+    for (const ulid of activeUlids) {
+      const progress = liveProgressByUlid[ulid];
+      if (progress) return progress;
+    }
+    const fallback = Object.values(liveProgressByUlid).find(
+      (item) => item.status === "running" || item.status === "paused",
+    );
+    return fallback ?? null;
+  }, [status?.active_scan_ulids, liveProgressByUlid]);
+
   return (
     <I18nProvider locale={prefs.locale}>
       <div
@@ -287,6 +367,7 @@ export function App({
           keyStatus={status?.key_status ?? null}
           onOpenUnlock={() => setUnlockModalOpen(true)}
           activeScanCount={status?.active_scan_ulids.length ?? 0}
+          activeScanProgress={primaryActiveScanProgress}
           sseStatus={sseStatus}
           sessionExpired={sessionExpired}
         >
@@ -299,8 +380,22 @@ export function App({
               onOpenUnlock={() => setUnlockModalOpen(true)}
               onLockKeys={handleLock}
             />
+          ) : activeNav === "packs" ? (
+            <PacksView
+              client={client}
+              packsRevision={packsRevision}
+              autoLoad={clientReady}
+              onPacksChanged={() => void refreshStatus()}
+            />
           ) : (
-            <PlaceholderSection section={activeNav} />
+            <ScansView
+              client={client}
+              dialogs={dialogs}
+              liveProgressByUlid={liveProgressByUlid}
+              scansRevision={scansRevision}
+              autoLoad={clientReady}
+              onScansChanged={() => void refreshStatus()}
+            />
           )}
         </Shell>
 

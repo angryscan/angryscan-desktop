@@ -22,15 +22,28 @@ export function FsBrowserModal({
   const { locale, t } = useI18n();
   const browser = useFsBrowser(client, open);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
     const previousFocus = document.activeElement as HTMLElement | null;
 
+    if (dialogRef.current) {
+      const firstFocusable =
+        dialogRef.current.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (firstFocusable) {
+        firstFocusable.focus();
+      } else {
+        dialogRef.current.focus();
+      }
+    }
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key === "Tab" && dialogRef.current) {
@@ -40,7 +53,10 @@ export function FsBrowserModal({
         if (focusable.length === 0) return;
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
-        if (event.shiftKey && document.activeElement === first) {
+        if (!dialogRef.current.contains(document.activeElement)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && document.activeElement === first) {
           event.preventDefault();
           last.focus();
         } else if (!event.shiftKey && document.activeElement === last) {
@@ -55,7 +71,7 @@ export function FsBrowserModal({
       document.removeEventListener("keydown", handleKeyDown);
       previousFocus?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -68,6 +84,7 @@ export function FsBrowserModal({
     >
       <div
         ref={dialogRef}
+        tabIndex={-1}
         className="flex max-h-[80vh] w-full max-w-2xl flex-col rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-xl"
       >
         <div className="flex items-center justify-between gap-3">

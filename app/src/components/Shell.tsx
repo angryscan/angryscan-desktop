@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { KeyStatusDto, ShellLayoutDto } from "../api/generated";
 import type { SseConnectionStatus } from "../api/sse";
 import { useI18n } from "../i18n";
+import type { ScanProgressEvent } from "./ScansView";
 
 export type NavSection = "scans" | "packs" | "settings";
 
@@ -14,6 +15,7 @@ export interface ShellProps {
   keyStatus: KeyStatusDto | null;
   onOpenUnlock: () => void;
   activeScanCount: number;
+  activeScanProgress?: ScanProgressEvent | null;
   sseStatus: SseConnectionStatus;
   sessionExpired: boolean;
   children: ReactNode;
@@ -28,6 +30,7 @@ export function Shell({
   keyStatus,
   onOpenUnlock,
   activeScanCount,
+  activeScanProgress = null,
   sseStatus,
   sessionExpired,
   children,
@@ -88,10 +91,17 @@ export function Shell({
 
   const collapsedKeyIcon = isKeyUnknown ? "—" : isLocked ? "🔒" : "🔑";
 
+  const livePct =
+    activeScanProgress && Number.isFinite(activeScanProgress.weighted_progress_pct)
+      ? Math.max(0, Math.min(100, Math.round(activeScanProgress.weighted_progress_pct)))
+      : null;
+
   const activeScanLabel =
-    activeScanCount > 0
-      ? t.shell.activeScansCount(activeScanCount)
-      : t.shell.activeScansNone;
+    livePct !== null
+      ? t.shell.activeScanProgress(livePct)
+      : activeScanCount > 0
+        ? t.shell.activeScansCount(activeScanCount)
+        : t.shell.activeScansNone;
 
   const showSseBanner =
     sseStatus === "reconnecting" || sseStatus === "disconnected";
@@ -164,9 +174,20 @@ export function Shell({
             <button
               type="button"
               onClick={() => onSelectNav("scans")}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
-              {activeScanLabel}
+              <span>{activeScanLabel}</span>
+              {livePct !== null ? (
+                <span
+                  className="inline-block h-1.5 w-12 overflow-hidden rounded-full bg-[var(--bg-surface)]"
+                  aria-hidden="true"
+                >
+                  <span
+                    className="block h-full rounded-full bg-[var(--accent)]"
+                    style={{ width: `${livePct}%` }}
+                  />
+                </span>
+              ) : null}
             </button>
 
             <button
@@ -266,7 +287,28 @@ export function Shell({
                 sidebarCollapsed ? "text-center" : "text-left"
               }`}
             >
-              {sidebarCollapsed ? String(activeScanCount) : activeScanLabel}
+              {sidebarCollapsed ? (
+                livePct !== null ? (
+                  `${livePct}%`
+                ) : (
+                  String(activeScanCount)
+                )
+              ) : (
+                <span className="flex flex-col gap-1">
+                  <span className="truncate">{activeScanLabel}</span>
+                  {livePct !== null ? (
+                    <span
+                      className="block h-1 w-full overflow-hidden rounded-full bg-[var(--bg-surface)]"
+                      aria-hidden="true"
+                    >
+                      <span
+                        className="block h-full rounded-full bg-[var(--accent)]"
+                        style={{ width: `${livePct}%` }}
+                      />
+                    </span>
+                  ) : null}
+                </span>
+              )}
             </button>
 
             <button

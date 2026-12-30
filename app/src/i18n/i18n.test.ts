@@ -9,6 +9,8 @@ import type {
 } from "../api/generated";
 import {
   formatApiError,
+  formatBytes,
+  formatDurationSecs,
   formatKeyProvider,
   formatKeySource,
   formatKeyWarning,
@@ -16,6 +18,7 @@ import {
   formatScanStatus,
   formatTransportMode,
   formatWorkspaceMode,
+  getDictionary,
 } from "./index";
 
 const LOCALES: LocaleDto[] = ["ru", "en"];
@@ -61,6 +64,7 @@ describe("i18n formatters", () => {
     ];
 
     for (const locale of LOCALES) {
+      const dict = getDictionary(locale);
       const outputs: string[] = [
         ...keySources.map((s) => formatKeySource(locale, s)),
         ...keyProviders.map((p) => formatKeyProvider(locale, p)),
@@ -71,6 +75,21 @@ describe("i18n formatters", () => {
         formatWorkspaceMode(locale, "portable"),
         formatTransportMode(locale, "tauri"),
         formatTransportMode(locale, "web"),
+        dict.key.capsLockWarning,
+        dict.packs.title,
+        dict.packs.subtitle,
+        dict.packs.importButton,
+        dict.packs.untrustedTitle,
+        dict.packs.pubkeyInvalid,
+        dict.scans.title,
+        dict.scans.subtitle,
+        dict.scans.newScanTitle,
+        dict.scans.fastScanLabel,
+        dict.scans.pause,
+        dict.scans.resume,
+        dict.scans.cancel,
+        dict.scans.delete,
+        dict.errors.conflictRetryable,
       ];
 
       for (const out of outputs) {
@@ -128,5 +147,37 @@ describe("i18n formatters", () => {
       retryable: false,
     });
     expect(formatApiError("ru", unsupported)).toContain("корректность");
+
+    const retryableConflict = new ApiError({
+      status: 409,
+      code: "conflict",
+      message: "busy",
+      retryable: true,
+    });
+    expect(formatApiError("ru", retryableConflict)).toContain("Повторите");
+    expect(formatApiError("en", retryableConflict)).toContain("retry");
+
+    const nonRetryableConflict = new ApiError({
+      status: 409,
+      code: "conflict",
+      message: "conflict",
+      retryable: false,
+    });
+    expect(formatApiError("ru", nonRetryableConflict)).not.toBe(
+      formatApiError("ru", retryableConflict),
+    );
+  });
+
+  it("formats byte sizes and durations in RU and EN", () => {
+    expect(formatBytes("ru", -1)).toBe("0 Б");
+    expect(formatBytes("en", Number.NaN)).toBe("0 B");
+    expect(formatBytes("ru", 512)).toBe("512 Б");
+    expect(formatBytes("ru", 2048)).toBe("2.0 КБ");
+    expect(formatBytes("en", 1024 * 1024)).toBe("1.0 MB");
+
+    expect(formatDurationSecs("ru", null)).toBe("—");
+    expect(formatDurationSecs("ru", 45)).toBe("45 с");
+    expect(formatDurationSecs("ru", 125)).toBe("2 мин 5 с");
+    expect(formatDurationSecs("en", 3660)).toBe("1h 1m");
   });
 });

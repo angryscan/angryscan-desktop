@@ -196,4 +196,240 @@ describe("App", () => {
     expect(screen.getByText("Installed")).toBeInTheDocument();
     expect(heartbeat.type).toBe("heartbeat");
   });
+
+  it("clears stale live scan_progress when SSE emits scan_state_changed: paused", async () => {
+    const encoder = new TextEncoder();
+    let sseController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let scanStatus: "running" | "paused" = "running";
+
+    const statusDto: SystemStatusDto = {
+      version: "0.1.0",
+      transport: "web",
+      workspace_mode: "installed",
+      data_dir: "workspace",
+      key_status: {
+        provider: "auto",
+        unlocked: true,
+        key_source: "os_keystore",
+        key_warning: null,
+        key_id_hex: "0123456789abcdef",
+      },
+      tray_available: true,
+      packs_count: 0,
+      active_scan_ulids: ["01JSCAN_LIVE"],
+    };
+    const prefsDto: DesktopPrefsDto = {
+      schema_version: 1,
+      theme: "dark",
+      locale: "ru",
+      shell: "sidebar",
+      sidebar_collapsed: false,
+      close_to_tray: true,
+      notifications_enabled: true,
+      hide_values_on_blur: true,
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/system/status")) {
+        return new Response(
+          JSON.stringify({
+            ...statusDto,
+            active_scan_ulids: scanStatus === "running" ? ["01JSCAN_LIVE"] : [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/desktop/prefs")) {
+        return new Response(JSON.stringify(prefsDto), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/scans")) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                scan_ulid: "01JSCAN_LIVE",
+                display_name: "Live Scan",
+                status: scanStatus,
+                created_at_ms: 1735689600000,
+                updated_at_ms: 1735689600000,
+                targets: ["/data"],
+                objects_scanned: 4,
+                objects_affected: 0,
+                objects_errored: 0,
+                total_findings: 0,
+                active: true,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/events")) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            sseController = controller;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const client = new ApiClient({
+      isTauri: () => false,
+      getWindowHash: () => "",
+      fetchImpl,
+    });
+
+    render(<App apiClient={client} autoConnect />);
+
+    expect(await screen.findByText("Live Scan")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(sseController).not.toBeNull();
+    });
+
+    const progressEvent: SseEventDto = {
+      type: "scan_progress",
+      scan_ulid: "01JSCAN_LIVE",
+      status: "running",
+      weighted_progress_pct: 42,
+      discovery_finished: true,
+      discovered_objects: 10,
+      selected_objects: 10,
+      scanned_objects: 4,
+      affected_objects: 0,
+      skipped_objects: 0,
+      errored_objects: 0,
+      total_findings: 0,
+      bytes_scanned: 1024,
+      total_bytes: 2048,
+      elapsed_ms: 1000,
+      bytes_per_sec: 1024 * 1024,
+      files_per_sec: 2,
+      eta_secs: 10,
+      active_objects: [],
+    };
+    sseController!.enqueue(
+      encoder.encode(`data: ${JSON.stringify(progressEvent)}\n\n`),
+    );
+
+    expect(await screen.findByText("Скан: 42%")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Пауза" })).toBeInTheDocument();
+
+    scanStatus = "paused";
+    const pausedEvent: SseEventDto = {
+      type: "scan_state_changed",
+      scan_ulid: "01JSCAN_LIVE",
+      status: "paused",
+      error: null,
+    };
+    sseController!.enqueue(
+      encoder.encode(`data: ${JSON.stringify(pausedEvent)}\n\n`),
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Продолжить" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Скан: 42%")).not.toBeInTheDocument();
+  });
+
+  it("prevents stale GET /api/v1/desktop/prefs from overwriting a completed user PUT", async () => {
+    let resolveDelayedGet!: (res: Response) => void;
+    const delayedGetPromise = new Promise<Response>((resolve) => {
+      resolveDelayedGet = resolve;
+    });
+
+    const statusDto: SystemStatusDto = {
+      version: "0.1.0",
+      transport: "web",
+      workspace_mode: "installed",
+      data_dir: "workspace",
+      key_status: {
+        provider: "auto",
+        unlocked: true,
+        key_source: "os_keystore",
+        key_warning: null,
+        key_id_hex: null,
+      },
+      tray_available: true,
+      packs_count: 0,
+      active_scan_ulids: [],
+    };
+
+    const fetchImpl = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/api/v1/system/status")) {
+          return new Response(JSON.stringify(statusDto), { status: 200 });
+        }
+        if (method === "GET" && url.endsWith("/api/v1/desktop/prefs")) {
+          return delayedGetPromise;
+        }
+        if (method === "PUT" && url.endsWith("/api/v1/desktop/prefs")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+            string,
+            unknown
+          >;
+          return new Response(
+            JSON.stringify({ schema_version: 1, ...body }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/v1/events")) {
+          const stream = new ReadableStream<Uint8Array>({ start() {} });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      },
+    );
+
+    const client = new ApiClient({
+      isTauri: () => false,
+      getWindowHash: () => "",
+      fetchImpl,
+    });
+
+    const { container } = render(
+      <App apiClient={client} initialNav="settings" autoConnect />,
+    );
+
+    // User switches theme to light while initial GET /api/v1/desktop/prefs is still pending
+    fireEvent.click(screen.getByRole("button", { name: "Светлая" }));
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-theme="light"]'),
+      ).toBeInTheDocument();
+    });
+
+    // Now the stale initial GET resolves with theme: "dark"
+    resolveDelayedGet(
+      new Response(
+        JSON.stringify({
+          schema_version: 1,
+          theme: "dark",
+          locale: "ru",
+          shell: "sidebar",
+          sidebar_collapsed: false,
+          close_to_tray: true,
+          notifications_enabled: true,
+          hide_values_on_blur: true,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-theme="light"]'),
+      ).toBeInTheDocument();
+    });
+  });
 });

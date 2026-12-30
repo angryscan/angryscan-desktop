@@ -77,6 +77,50 @@ export function formatTransportMode(
   return getDictionary(locale).settings.transports[transport];
 }
 
+export function formatBytes(locale: LocaleDto, bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    return locale === "ru" ? "0 Б" : "0 B";
+  }
+  const units =
+    locale === "ru"
+      ? ["Б", "КБ", "МБ", "ГБ", "ТБ"]
+      : ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const formatted =
+    unitIndex === 0
+      ? Math.round(value).toString()
+      : value >= 100
+        ? value.toFixed(0)
+        : value.toFixed(1);
+  return `${formatted} ${units[unitIndex]}`;
+}
+
+export function formatDurationSecs(
+  locale: LocaleDto,
+  seconds: number | null,
+): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {
+    return getDictionary(locale).scans.etaUnknown;
+  }
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (locale === "ru") {
+    if (hours > 0) return `${hours} ч ${mins} мин`;
+    if (mins > 0) return `${mins} мин ${secs} с`;
+    return `${secs} с`;
+  }
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
 export function formatApiError(locale: LocaleDto, error: unknown): string {
   const dict = getDictionary(locale);
 
@@ -109,7 +153,9 @@ export function formatApiError(locale: LocaleDto, error: unknown): string {
       return dict.errors.notFound;
     }
     if (error.status === 409 || error.code === "conflict") {
-      return dict.errors.conflict;
+      return error.retryable
+        ? dict.errors.conflictRetryable
+        : dict.errors.conflict;
     }
     if (
       error.status === 400 ||
