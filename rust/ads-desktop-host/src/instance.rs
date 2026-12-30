@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -77,6 +77,26 @@ const O_NOFOLLOW: i32 = {
     ))]
     {
         0x0100
+    }
+};
+
+/// Platform-specific `O_NONBLOCK` flag without `libc` or `unsafe`.
+#[cfg(unix)]
+const O_NONBLOCK: i32 = {
+    #[cfg(target_os = "linux")]
+    {
+        0o4_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        0x0004
     }
 };
 
@@ -312,18 +332,19 @@ pub fn send_focus_request(record: &FocusRecord) -> Result<bool, HostError> {
         .flush()
         .map_err(|err| HostError::FocusRequestFailed(err.to_string()))?;
 
-    let mut response = Vec::new();
-    stream
-        .take(MAX_FOCUS_RESPONSE_BYTES as u64)
-        .read_to_end(&mut response)
+    let mut line = Vec::new();
+    let bytes_read = BufReader::new(stream.take(MAX_FOCUS_RESPONSE_BYTES as u64))
+        .read_until(b'\n', &mut line)
         .map_err(|err| HostError::FocusRequestFailed(err.to_string()))?;
+    if bytes_read == 0 {
+        return Err(HostError::FocusRequestFailed(
+            "empty or invalid HTTP response".to_owned(),
+        ));
+    }
 
-    let status_line = std::str::from_utf8(&response)
-        .ok()
-        .and_then(|text| text.lines().next())
-        .ok_or_else(|| {
-            HostError::FocusRequestFailed("empty or invalid HTTP response".to_owned())
-        })?;
+    let status_line = std::str::from_utf8(&line)
+        .map(str::trim_end)
+        .map_err(|_| HostError::FocusRequestFailed("empty or invalid HTTP response".to_owned()))?;
 
     Ok(is_accepted_focus_status(status_line))
 }
@@ -391,6 +412,9 @@ impl FocusGate {
 
     fn verify_and_try_trigger_at(&self, provided_token: &str, now: Instant) -> FocusGateOutcome {
         let expected = self.expected_token.as_bytes();
+        if expected.is_empty() {
+            return FocusGateOutcome::InvalidToken;
+        }
         let provided = provided_token.as_bytes();
         if expected.len() != provided.len() || !bool::from(expected.ct_eq(provided)) {
             return FocusGateOutcome::InvalidToken;
@@ -453,7 +477,7 @@ fn open_nofollow_readonly(path: &Path) -> Result<File, HostError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     }
     #[cfg(not(unix))]
     if let Ok(meta) = std::fs::symlink_metadata(path) {
@@ -711,5 +735,73 @@ mod tests {
         let accepted = send_focus_request(&record).expect("send focus request");
         assert!(accepted);
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn focus_gate_rejects_empty_expected_token() {
+        let gate = FocusGate::new(Zeroizing::new(String::new()), FOCUS_DEBOUNCE_DURATION);
+        assert_eq!(
+            gate.verify_and_try_trigger_at("", Instant::now()),
+            FocusGateOutcome::InvalidToken
+        );
+    }
+
+    #[test]
+    fn send_focus_request_returns_on_status_line_without_waiting_for_eof_or_utf8_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let token = generate_hex_token_256().expect("token");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            // Send status line + headers + non-UTF-8 body, and keep the socket open
+            // until the client finishes (proving client did not block until 1s timeout).
+            let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".to_vec();
+            resp.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
+            stream.write_all(&resp).expect("write response");
+            stream.flush().expect("flush");
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let record = FocusRecord {
+            port,
+            pid: std::process::id(),
+            focus_token: token,
+        };
+        let started = Instant::now();
+        let accepted = send_focus_request(&record).expect("send focus request");
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        server.join().expect("server thread");
+
+        assert!(accepted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected prompt return on status line, took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_focus_record_does_not_block_on_fifo() {
+        let dir = tempdir().expect("temp dir");
+        let fifo_path = dir.path().join(FOCUS_FILE_NAME);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let started = Instant::now();
+        let err = read_focus_record_with_retry(dir.path(), 1, Duration::ZERO)
+            .expect_err("FIFO must be rejected as non-regular file");
+        assert!(matches!(err, HostError::InvalidFocusRecord(_)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "O_NONBLOCK must prevent blocking on FIFO"
+        );
     }
 }

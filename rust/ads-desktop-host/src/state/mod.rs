@@ -92,24 +92,24 @@ impl HostState {
         Self::open_with_passphrase(mode, transport, tray_available, focus_token, env_passphrase)
     }
 
-    pub(crate) fn open_with_passphrase(
-        mode: WorkspaceMode,
+    /// Opens a workspace using caller-supplied [`WorkspaceOpenOptions`] (without reading
+    /// process environment variables for the passphrase).
+    pub fn open_with_options(
+        mut open_opts: WorkspaceOpenOptions,
         transport: TransportModeDto,
         tray_available: bool,
         focus_token: String,
-        env_passphrase: Option<Zeroizing<String>>,
     ) -> Result<Self, HostError> {
-        let env_passphrase = env_passphrase.filter(|s| !s.is_empty());
+        let mode = open_opts.mode.clone();
         let workspace_mode = WorkspaceModeDto::from(&mode);
-        let store = WorkspaceStore::from_mode(mode.clone());
+        let store = WorkspaceStore::from_mode(mode);
         store.init_dirs()?;
         let _reconciled = reconcile_workspace_scans(&store)?;
 
         let config = store.load_or_default_config()?;
-        let mut open_opts = WorkspaceOpenOptions::with_mode(mode);
+        open_opts.passphrase = open_opts.passphrase.filter(|s| !s.is_empty());
 
-        let workspace = if let Some(pass) = env_passphrase {
-            open_opts.passphrase = Some(pass);
+        let workspace = if open_opts.passphrase.is_some() {
             Workspace::open(open_opts)?
         } else if matches!(config.key_provider, KeyProviderSetting::Passphrase { .. }) {
             Workspace::open_locked(open_opts)?
@@ -138,6 +138,18 @@ impl HostState {
         })
     }
 
+    pub(crate) fn open_with_passphrase(
+        mode: WorkspaceMode,
+        transport: TransportModeDto,
+        tray_available: bool,
+        focus_token: String,
+        env_passphrase: Option<Zeroizing<String>>,
+    ) -> Result<Self, HostError> {
+        let mut open_opts = WorkspaceOpenOptions::with_mode(mode);
+        open_opts.passphrase = env_passphrase;
+        Self::open_with_options(open_opts, transport, tray_available, focus_token)
+    }
+
     /// Returns the current [`KeyStatusDto`] snapshot.
     #[must_use]
     pub fn key_status(&self) -> KeyStatusDto {
@@ -148,6 +160,12 @@ impl HostState {
     #[must_use]
     pub fn scans(&self) -> &ScanManager {
         &self.scans
+    }
+
+    /// Returns a reference to the multiplexed SSE event hub.
+    #[must_use]
+    pub fn events(&self) -> &EventHub {
+        &self.events
     }
 
     /// Returns whether a native system tray icon is currently available.

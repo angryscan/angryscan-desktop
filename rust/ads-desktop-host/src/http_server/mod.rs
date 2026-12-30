@@ -187,7 +187,7 @@ impl BoundServer {
         axum::serve(self.listener, self.router)
             .with_graceful_shutdown(async move {
                 shutdown.await;
-                let _ = shutdown_tx.send(true);
+                shutdown_tx.send_replace(true);
             })
             .await
             .map_err(HostError::Io)

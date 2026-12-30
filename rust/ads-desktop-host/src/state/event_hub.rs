@@ -47,4 +47,10 @@ impl EventHub {
     pub fn subscribe(&self) -> broadcast::Receiver<SseEventDto> {
         self.tx.subscribe()
     }
+
+    /// Returns the number of active subscribers currently attached to this hub.
+    #[must_use]
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
 }
